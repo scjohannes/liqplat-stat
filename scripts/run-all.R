@@ -41,6 +41,7 @@ run_order <- c(
   "analysis/02-overall-survival/07-acceptance-kaplan-meier",
   "analysis/02-overall-survival/08-survival-rates",
   "analysis/02-overall-survival/09-unadjusted",
+  "analysis/02-overall-survival/10-diagnosis-heterogeneity",
 
   "analysis/04-taooh/01-preparation.qmd",
   "analysis/04-taooh/02-imputation.qmd",

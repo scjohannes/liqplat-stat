@@ -3,12 +3,12 @@
     "Version": "4.6.2",
     "Repositories": [
       {
-        "Name": "CRAN",
-        "URL": "https://cloud.r-project.org"
+        "Name": "seantalts",
+        "URL": "https://seantalts.r-universe.dev"
       },
       {
-        "Name": "stan",
-        "URL": "https://stan-dev.r-universe.dev"
+        "Name": "CRAN",
+        "URL": "https://cloud.r-project.org"
       }
     ]
   },
@@ -5403,11 +5403,11 @@
     },
     "mostr": {
       "Package": "mostr",
-      "Version": "0.2.0",
+      "Version": "0.2.1",
       "Source": "GitHub",
       "Title": "Markov Ordinal State Transition Models",
-      "Authors@R": "c( person(\"Johannes\", \"Schwenke\", , \"johannes.schwenke@gmail.com\", role = c(\"aut\", \"cre\", \"cph\")), person(\"Felix\", \"Herkner\", , \"felix.herkner@meduniwien.ac.at\", role = c(\"aut\", \"cph\")))",
-      "Description": "Estimate state occupancy probabilities and treatment contrasts for longitudinal ordinal outcomes using discrete-time Markov transition models. Supports (partial) proportional-odds models fitted with 'VGAM', 'rms', or 'rmsb'.",
+      "Authors@R": "c( person(\"Johannes\", \"Schwenke\", , \"johannes.schwenke@gmail.com\", role = c(\"aut\", \"cre\", \"cph\"), comment = c(ORCID = \"0009-0006-9795-6181\")), person(\"Felix\", \"Herkner\", , \"felix.herkner@meduniwien.ac.at\", role = c(\"aut\", \"cph\"), comment = c(ORCID = \"0009-0008-6904-7452\")))",
+      "Description": "Estimate state occupancy probabilities, expected time in states and treatment contrasts for longitudinal ordinal outcomes using discrete-time Markov transition models, following Rohde et al. (2024) <doi:10.1002/sim.10133>. Supports first- and second-order (partial) proportional-odds models fitted with 'rms', 'VGAM', or 'rmsb'. Confidence intervals come from the delta method, from simulating the model coefficients, or from bootstrap resampling of patients. Also simulates ordinal trajectories from models based on three clinical trials and plots observed and estimated trajectories.",
       "License": "GPL (>= 2)",
       "Encoding": "UTF-8",
       "Roxygen": "list(markdown = TRUE)",
@@ -5430,18 +5430,15 @@
       "Depends": [
         "R (>= 4.1.0)"
       ],
-      "LazyData": "true",
       "Suggests": [
         "callr",
         "dplyr",
         "knitr",
         "Matrix",
-        "patchwork",
         "pkgload",
         "posterior",
         "rmsb",
         "rmarkdown",
-        "tibble",
         "tidyr",
         "testthat (>= 3.0.0)",
         "Hmisc",
@@ -5449,17 +5446,19 @@
       ],
       "Config/testthat/edition": "3",
       "VignetteBuilder": "knitr",
-      "Config/roxygen2/version": "8.1.0",
+      "Config/Needs/website": "patchwork",
+      "Config/roxygen2/version": "8.1.1",
       "URL": "https://scjohannes.github.io/mostr/, https://github.com/scjohannes/mostr",
       "BugReports": "https://github.com/scjohannes/mostr/issues",
       "RemoteType": "github",
       "RemoteHost": "api.github.com",
       "RemoteRepo": "mostr",
       "RemoteUsername": "scjohannes",
-      "RemoteRef": "main",
-      "RemoteSha": "63c34543b153684c663cca8503dfd1d75a0aea5b",
+      "RemotePkgRef": "scjohannes/mostr",
+      "RemoteRef": "HEAD",
+      "RemoteSha": "4caf8fd0e1b7465b9b82ab8999f9f2783901c28b",
       "NeedsCompilation": "yes",
-      "Author": "Johannes Schwenke [aut, cre, cph], Felix Herkner [aut, cph]",
+      "Author": "Johannes Schwenke [aut, cre, cph] (ORCID: <https://orcid.org/0009-0006-9795-6181>), Felix Herkner [aut, cph] (ORCID: <https://orcid.org/0009-0008-6904-7452>)",
       "Maintainer": "Johannes Schwenke <johannes.schwenke@gmail.com>"
     },
     "multcomp": {
@@ -6907,14 +6906,14 @@
     },
     "rms": {
       "Package": "rms",
-      "Version": "8.1-1",
+      "Version": "8.2-1",
       "Source": "Repository",
-      "Date": "2026-02-17",
+      "Date": "2026-11-01",
       "Title": "Regression Modeling Strategies",
       "Authors@R": "person(given  = c(\"Frank E\"), family = \"Harrell Jr\", role   = c(\"aut\", \"cre\"), email  = \"fh@fharrell.com\")",
       "Depends": [
         "R (>= 4.4.0)",
-        "Hmisc (>= 5.2-5)"
+        "Hmisc (>= 5.3-0)"
       ],
       "Imports": [
         "methods",
@@ -6935,7 +6934,8 @@
         "colorspace",
         "knitr",
         "grDevices",
-        "scales"
+        "scales",
+        "tinytable"
       ],
       "Suggests": [
         "boot",
@@ -6949,11 +6949,11 @@
         "lattice",
         "kableExtra"
       ],
-      "Description": "Regression modeling, testing, estimation, validation, graphics, prediction, and typesetting by storing enhanced model design attributes in the fit.  'rms' is a collection of functions that assist with and streamline modeling.  It also contains functions for binary and ordinal logistic regression models, ordinal models for continuous Y with a variety of distribution families, and the Buckley-James multiple regression model for right-censored responses, and implements penalized maximum likelihood estimation for logistic and ordinary linear models.  'rms' works with almost any regression model, but it was especially written to work with binary or ordinal regression models, Cox regression, accelerated failure time models, ordinary linear models,\tthe Buckley-James model, generalized least squares for serially or spatially correlated observations, generalized linear models, and quantile regression.",
+      "Description": "Regression modeling, testing, estimation, validation, graphics, prediction, and typesetting by storing enhanced model design attributes in the fit.  'rms' is a collection of functions that assist with and streamline modeling.  It also contains functions for binary and ordinal logistic regression models, ordinal models for continuous Y with a variety of distribution families and types of censoring with optional random effects, and the Buckley-James multiple regression model for right-censored responses, and implements penalized maximum likelihood estimation for logistic and ordinary linear models.  'rms' works with almost any regression model, but it was especially written to work with binary or ordinal regression models, Cox regression, accelerated failure time models, ordinary linear models,\tthe Buckley-James model, generalized least squares for serially or spatially correlated observations, generalized linear models, and quantile regression.",
       "License": "GPL (>= 2)",
       "URL": "https://hbiostat.org/R/rms/, https://github.com/harrelfe/rms",
       "LazyLoad": "yes",
-      "RoxygenNote": "7.3.3",
+      "Config/roxygen2/version": "8.1.1",
       "NeedsCompilation": "yes",
       "Author": "Frank E Harrell Jr [aut, cre]",
       "Maintainer": "Frank E Harrell Jr <fh@fharrell.com>",
@@ -7739,7 +7739,7 @@
     },
     "stanli": {
       "Package": "stanli",
-      "Version": "0.25.0",
+      "Version": "0.35.0",
       "Source": "Repository",
       "Type": "Package",
       "Title": "The Stan Language Interpreter",
@@ -7756,11 +7756,12 @@
         "utils",
         "tools",
         "methods",
-        "stats"
+        "stats",
+        "jsonlite"
       ],
       "Suggests": [
         "V8",
-        "jsonlite",
+        "QuickJSR",
         "posterior",
         "bayesplot",
         "loo",
@@ -7771,9 +7772,13 @@
         "cmdstanr",
         "shinystan",
         "brms",
+        "nutpieR (>= 1.9.0)",
+        "bridgesampling",
+        "coda",
+        "Matrix",
         "testthat (>= 3.0.0)"
       ],
-      "Additional_repositories": "https://stan-dev.r-universe.dev",
+      "Additional_repositories": "https://stan-dev.r-universe.dev, https://andytimm.r-universe.dev",
       "NeedsCompilation": "yes",
       "Config/roxygen2/version": "8.1.0",
       "Repository": "https://seantalts.r-universe.dev",
@@ -7781,8 +7786,8 @@
       "Maintainer": "Sean Talts <xitrium@gmail.com>",
       "RemoteType": "repository",
       "RemoteUrl": "https://github.com/seantalts/stanli",
-      "RemoteRef": "v0.25.0",
-      "RemoteSha": "bc66380ed8f4bccf3ad21c189fed95d804c6ccde",
+      "RemoteRef": "v0.35.0",
+      "RemoteSha": "381708ab4894ba0325b4e202bd390d1dd2f266f9",
       "RemoteSubdir": "r"
     },
     "stringi": {

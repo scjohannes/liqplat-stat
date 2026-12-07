@@ -132,14 +132,16 @@ model_files <- bind_rows(
       "Unadjusted, proportional hazards (182 days)",
       "Unadjusted, time-varying effect (182 days)",
       "Unadjusted, data lock, proportional hazards",
-      "Unadjusted, data lock, time-varying effect"
+      "Unadjusted, data lock, time-varying effect",
+      "Unadjusted, data lock, diagnosis heterogeneity"
     ),
     path = c(
       os("06-censoring", "results", "adjusted-censoring", "observed", "models", "model-01.rds"),
       os("06-censoring", "results", "adjusted-censoring", "administrative", "models", "model-01.rds"),
       os("06-censoring", "results", "scenarios", "models", "best-case-model.rds"),
       os("06-censoring", "results", "scenarios", "models", "worst-case-model.rds"),
-      os("09-unadjusted", "results", "models", str_glue("model-{c('ph-182', 'nph-182', 'ph-unrestricted', 'nph-unrestricted')}.rds"))
+      os("09-unadjusted", "results", "models", str_glue("model-{c('ph-182', 'nph-182', 'ph-unrestricted', 'nph-unrestricted')}.rds")),
+      os("10-diagnosis-heterogeneity", "results", "models", "model.rds")
     )
   ),
   tibble(

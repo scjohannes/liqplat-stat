@@ -1,0 +1,562 @@
+---
+title: "Overall survival, diagnosis treatment heterogeneity — results"
+subtitle: "Population-average, predictive, and diagnosis-specific treatment hazard ratios and standardized survival curves"
+format: html
+---
+
+- Exploratory extension beyond the SAP: unadjusted proportional hazards model with follow-up to the data lock and uncorrelated diagnosis random intercept and treatment random slope.
+- Diagnosis-specific treatment hazard ratios are $\exp(\beta_{\text{tx}} + b_{\text{tx},d})$; the population-average hazard ratio is $\exp(\beta_{\text{tx}})$ (for an average diagnosis, $b_{\text{tx}} = 0$); the predictive hazard ratio for a new diagnosis is $\exp(\beta_{\text{tx}} + b_{\text{tx,new}})$ with $b_{\text{tx,new}} \sim \mathcal{N}(0, \sigma_{\text{tx}}^2)$.
+
+```{r}
+#| label: setup
+#| include: false
+
+library(rstanarm)
+library(survival)
+library(ggsurvfit)
+library(ggdist)
+library(knitr)
+library(here)
+library(arrow)
+library(yaml)
+library(tidyverse)
+source(here("R", "plot-style.R"))
+
+config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "covariates.R"))
+source(here("R", "survival.R"))
+source(here("R", "posterior.R"))
+
+results_dir <- here(
+  "analysis", "02-overall-survival", "10-diagnosis-heterogeneity", "results"
+)
+figure_dir <- file.path(results_dir, "figures")
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+
+n_curve_draws <- config$posterior_draws$supporting
+pred_seed <- config$seeds$survival + 550L
+mcid <- config$analysis$hazard_ratio_mcid
+
+cohort <- read_parquet(
+  here("analysis", "00-data", "results", "analysis-cohort.parquet")
+) |>
+  select(
+    id,
+    tx,
+    diagnosis,
+    survival_time_days_unrestricted,
+    status_death_unrestricted
+  ) |>
+  mutate(
+    diagnosis = factor(diagnosis),
+    tx_plot = group_factor(tx)
+  ) |>
+  as.data.frame()
+
+fit <- readRDS(file.path(results_dir, "models", "model.rds"))
+max_follow_up <- max(cohort$survival_time_days_unrestricted)
+```
+
+## Observed counts by diagnosis
+
+```{r}
+#| label: observed-counts
+#| include: false
+
+diagnosis_counts <- cohort |>
+  summarise(
+    n_total = n(),
+    deaths_total = sum(status_death_unrestricted),
+    n_ctdna = sum(tx == 1),
+    deaths_ctdna = sum(status_death_unrestricted[tx == 1]),
+    n_usual = sum(tx == 0),
+    deaths_usual = sum(status_death_unrestricted[tx == 0]),
+    .by = diagnosis
+  ) |>
+  mutate(
+    diagnosis = as.character(diagnosis),
+    diagnosis_label = snomed_to_diagnosis(diagnosis)
+  ) |>
+  arrange(desc(n_total), desc(deaths_total), diagnosis_label)
+
+write_parquet(
+  diagnosis_counts,
+  file.path(results_dir, "diagnosis-counts.parquet"),
+  compression = "zstd"
+)
+```
+
+## Population-level, predictive, and heterogeneity summaries
+
+```{r}
+#| label: heterogeneity-summaries
+#| include: false
+
+draws_matrix <- as.matrix(fit)
+n_post_draws <- nrow(draws_matrix)
+
+beta_tx <- draws_matrix[, "tx"]
+var_intercept <- draws_matrix[, "Sigma[diagnosis:(Intercept),(Intercept)]"]
+var_tx <- draws_matrix[, "Sigma[diagnosis:tx,tx]"]
+sd_intercept <- sqrt(var_intercept)
+sd_tx <- sqrt(var_tx)
+
+set.seed(pred_seed + 10L)
+b_tx_new <- rnorm(n_post_draws, mean = 0, sd = sd_tx) # simulate one new diagnosis slope. Posterior predictive hazard ratio for a new unobserved diagnosis.
+
+hr_draws <- tibble(
+  draw = seq_len(n_post_draws),
+  log_hazard_ratio = beta_tx,
+  hazard_ratio = exp(beta_tx),
+  predictive_log_hazard_ratio = beta_tx + b_tx_new,
+  predictive_hazard_ratio = exp(beta_tx + b_tx_new),
+  sd_intercept = sd_intercept,
+  sd_tx = sd_tx
+)
+
+hr_summary <- bind_rows(
+  tibble(estimand = "Population average", value = hr_draws$hazard_ratio),
+  tibble(estimand = "New diagnosis (predictive)", value = hr_draws$predictive_hazard_ratio)
+) |>
+  summarise(
+    median = median(value),
+    ci_66_low = quantile(value, 0.17, names = FALSE),
+    ci_66_high = quantile(value, 0.83, names = FALSE),
+    ci_95_low = quantile(value, 0.025, names = FALSE),
+    ci_95_high = quantile(value, 0.975, names = FALSE),
+    ci_99_low = quantile(value, 0.005, names = FALSE),
+    ci_99_high = quantile(value, 0.995, names = FALSE),
+    probability_benefit = mean(value < 1),
+    probability_below_mcid = mean(value < mcid),
+    draws = n(),
+    .by = estimand
+  )
+
+heterogeneity_summary <- bind_rows(
+  tibble(
+    component = "intercept_sd",
+    label = "Diagnosis random intercept SD (log hazard)",
+    value = sd_intercept
+  ),
+  tibble(
+    component = "tx_slope_sd",
+    label = "Diagnosis treatment-slope SD (log HR)",
+    value = sd_tx
+  )
+) |>
+  summarise(
+    mean = mean(value),
+    median = median(value),
+    ci_66_low = quantile(value, 0.17, names = FALSE),
+    ci_66_high = quantile(value, 0.83, names = FALSE),
+    ci_95_low = quantile(value, 0.025, names = FALSE),
+    ci_95_high = quantile(value, 0.975, names = FALSE),
+    draws = n(),
+    .by = c(component, label)
+  )
+
+write_parquet(
+  hr_draws,
+  file.path(results_dir, "hazard-ratio-draws.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  hr_summary,
+  file.path(results_dir, "hazard-ratio-summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  heterogeneity_summary,
+  file.path(results_dir, "heterogeneity-summary.parquet"),
+  compression = "zstd"
+)
+```
+
+```{r}
+#| label: tbl-os-heterogeneity-overall
+#| tbl-cap: "Population-average and new-diagnosis predictive treatment hazard ratio (ctDNA versus usual care)"
+#| echo: false
+
+kable(hr_summary, digits = 3)
+```
+
+```{r}
+#| label: tbl-os-heterogeneity-sd
+#| tbl-cap: "Posterior summaries of the between-diagnosis standard deviations (log-hazard scale)"
+#| echo: false
+
+kable(heterogeneity_summary, digits = 3)
+```
+
+## Diagnosis-specific treatment effects and baseline hazards
+
+```{r}
+#| label: diagnosis-specific
+#| include: false
+
+diagnoses <- levels(cohort$diagnosis)
+
+diagnosis_hr_draws <- map(diagnoses, \(code) {
+  slope_col <- paste0("b[tx diagnosis:", code, "]")
+  intercept_col <- paste0("b[(Intercept) diagnosis:", code, "]")
+  stopifnot(
+    slope_col %in% colnames(draws_matrix),
+    intercept_col %in% colnames(draws_matrix)
+  )
+
+  b_tx <- draws_matrix[, slope_col]
+  b_0 <- draws_matrix[, intercept_col]
+
+  tibble(
+    diagnosis = code,
+    draw = seq_len(n_post_draws),
+    random_intercept = b_0,
+    random_slope = b_tx,
+    log_hazard_ratio = beta_tx + b_tx,
+    hazard_ratio = exp(beta_tx + b_tx)
+  )
+}) |>
+  list_rbind()
+
+diagnosis_hr_summary <- diagnosis_hr_draws |>
+  summarise(
+    median = median(hazard_ratio),
+    ci_66_low = quantile(hazard_ratio, 0.17, names = FALSE),
+    ci_66_high = quantile(hazard_ratio, 0.83, names = FALSE),
+    ci_95_low = quantile(hazard_ratio, 0.025, names = FALSE),
+    ci_95_high = quantile(hazard_ratio, 0.975, names = FALSE),
+    ci_99_low = quantile(hazard_ratio, 0.005, names = FALSE),
+    ci_99_high = quantile(hazard_ratio, 0.995, names = FALSE),
+    probability_benefit = mean(hazard_ratio < 1),
+    probability_below_mcid = mean(hazard_ratio < mcid),
+    slope_median = median(random_slope),
+    slope_ci_95_low = quantile(random_slope, 0.025, names = FALSE),
+    slope_ci_95_high = quantile(random_slope, 0.975, names = FALSE),
+    intercept_median = median(random_intercept),
+    intercept_ci_95_low = quantile(random_intercept, 0.025, names = FALSE),
+    intercept_ci_95_high = quantile(random_intercept, 0.975, names = FALSE),
+    .by = diagnosis
+  ) |>
+  right_join(diagnosis_counts, by = "diagnosis") |>
+  relocate(
+    diagnosis, diagnosis_label, n_total, deaths_total,
+    n_ctdna, deaths_ctdna, n_usual, deaths_usual
+  ) |>
+  arrange(desc(n_total), desc(deaths_total), diagnosis_label)
+
+write_parquet(
+  diagnosis_hr_draws,
+  file.path(results_dir, "diagnosis-hr-draws.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  diagnosis_hr_summary,
+  file.path(results_dir, "diagnosis-hr-summary.parquet"),
+  compression = "zstd"
+)
+```
+
+```{r}
+#| label: tbl-os-heterogeneity-diagnoses
+#| tbl-cap: "Diagnosis-specific treatment hazard ratios (ctDNA versus usual care), ordered by total participants"
+#| echo: false
+
+diagnosis_hr_summary |>
+  select(
+    diagnosis_label, n_ctdna, deaths_ctdna, n_usual, deaths_usual,
+    median, ci_95_low, ci_95_high, probability_benefit, probability_below_mcid
+  ) |>
+  kable(digits = 3)
+```
+
+## Standardized survival curves and prediction checks
+
+```{r}
+#| label: survival-curves
+#| include: false
+
+curves <- posterior_standardized_survival_draws(
+  fit,
+  cohort,
+  horizon = max_follow_up,
+  n_points = 200L,
+  n_draws = n_curve_draws,
+  seed = pred_seed
+) |>
+  mutate(tx = as.integer(tx))
+
+curve_summary <- curves |>
+  summarise(
+    median = median(survival),
+    lower = quantile(survival, 0.025, names = FALSE),
+    upper = quantile(survival, 0.975, names = FALSE),
+    .by = c(tx, time)
+  )
+
+write_parquet(
+  curve_summary,
+  file.path(results_dir, "survival-curve-summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  curves,
+  file.path(results_dir, "standardized-survival-draws.parquet"),
+  compression = "zstd"
+)
+
+# Verify standardization equals patient-level averaging and that both diagnosis
+# random intercepts and treatment random slopes enter survival predictions.
+check_data <- cohort |>
+  mutate(tx = 1)
+individual <- posterior_survfit_compatible(
+  fit,
+  newdata = check_data,
+  times = 182,
+  extrapolate = FALSE,
+  standardise = FALSE,
+  return_matrix = TRUE,
+  draws = 100L,
+  seed = pred_seed
+)[[1]]
+standardized <- posterior_survfit_compatible(
+  fit,
+  newdata = check_data,
+  times = 182,
+  extrapolate = FALSE,
+  standardise = TRUE,
+  return_matrix = TRUE,
+  draws = 100L,
+  seed = pred_seed
+)[[1]]
+averaging_error <- max(abs(rowMeans(individual) - as.numeric(standardized)))
+
+contrast_base <- cohort[rep(1L, length(diagnoses)), ]
+contrast_base$diagnosis <- factor(diagnoses, levels = diagnoses)
+pred_0 <- posterior_survfit_compatible(
+  fit,
+  newdata = mutate(contrast_base, tx = 0),
+  times = 182,
+  extrapolate = FALSE,
+  standardise = FALSE,
+  return_matrix = TRUE,
+  draws = 100L,
+  seed = pred_seed
+)[[1]]
+pred_1 <- posterior_survfit_compatible(
+  fit,
+  newdata = mutate(contrast_base, tx = 1),
+  times = 182,
+  extrapolate = FALSE,
+  standardise = FALSE,
+  return_matrix = TRUE,
+  draws = 100L,
+  seed = pred_seed
+)[[1]]
+implied_log_hr <- log(-log(pred_1)) - log(-log(pred_0))
+intercept_contrast <- max(apply(pred_0, 1, \(x) diff(range(x))))
+slope_contrast <- max(apply(implied_log_hr, 1, \(x) diff(range(x))))
+
+stopifnot(
+  averaging_error < 1e-10,
+  intercept_contrast > 1e-8,
+  slope_contrast > 1e-8
+)
+
+prediction_checks <- tibble(
+  maximum_averaging_error = averaging_error,
+  maximum_intercept_contrast = intercept_contrast,
+  maximum_log_hr_contrast = slope_contrast
+)
+
+write_parquet(
+  prediction_checks,
+  file.path(results_dir, "prediction-checks.parquet"),
+  compression = "zstd"
+)
+```
+
+```{r}
+#| label: tbl-os-heterogeneity-checks
+#| tbl-cap: "Prediction checks at day 182"
+#| echo: false
+
+kable(prediction_checks, digits = 10)
+```
+
+## Figures
+
+```{r}
+#| label: build-plots
+#| include: false
+
+# Forest plot of diagnosis-specific treatment HRs, population average, and
+# new-diagnosis predictive HR.
+diagnosis_labels <- diagnosis_counts |>
+  mutate(
+    axis_label = str_glue(
+      "{diagnosis_label} ({deaths_ctdna}/{n_ctdna}, {deaths_usual}/{n_usual})"
+    )
+  )
+
+forest_draws <- bind_rows(
+  diagnosis_hr_draws |>
+    left_join(select(diagnosis_labels, diagnosis, axis_label), by = "diagnosis") |>
+    transmute(
+      group = "Diagnosis-specific",
+      label = axis_label,
+      hazard_ratio = hazard_ratio
+    ),
+  hr_draws |>
+    transmute(
+      group = "Overall",
+      label = "Population average",
+      hazard_ratio = hazard_ratio
+    ),
+  hr_draws |>
+    transmute(
+      group = "Overall",
+      label = "New diagnosis (predictive)",
+      hazard_ratio = predictive_hazard_ratio
+    )
+) |>
+  mutate(
+    group = factor(group, levels = c("Overall", "Diagnosis-specific")),
+    label = factor(
+      label,
+      levels = rev(c(
+        "Population average",
+        "New diagnosis (predictive)",
+        diagnosis_labels$axis_label
+      ))
+    )
+  )
+
+forest_plot <- ggplot(forest_draws, aes(x = hazard_ratio, y = label)) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    colour = reference_line_colour
+  ) +
+  geom_vline(
+    xintercept = mcid,
+    linetype = "dotted",
+    colour = reference_line_colour
+  ) +
+  stat_halfeye(
+    .width = c(0.66, 0.99),
+    point_interval = median_qi,
+    normalize = "groups",
+    scale = 0.75
+  ) +
+  facet_grid(rows = vars(group), scales = "free_y", space = "free_y") +
+  scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4)) +
+  coord_cartesian(xlim = c(0.1, 4)) +
+  labs(
+    x = "Hazard ratio of death, ctDNA versus usual care",
+    y = NULL
+  )
+
+save_figure(
+  forest_plot,
+  file.path(figure_dir, "diagnosis-hazard-ratios.png"),
+  height = 10
+)
+
+overall_hr_plot <- bind_rows(
+  tibble(panel = "Population average", draw = hr_draws$hazard_ratio),
+  tibble(panel = "New diagnosis (predictive)", draw = hr_draws$predictive_hazard_ratio)
+) |>
+  mutate(
+    panel = factor(panel, levels = c("Population average", "New diagnosis (predictive)"))
+  ) |>
+  plot_hazard_ratio(mcid = mcid)
+
+save_figure(
+  overall_hr_plot,
+  file.path(figure_dir, "hazard-ratio-posterior.png"),
+  height = 6
+)
+
+sd_plot <- bind_rows(
+  tibble(panel = "Diagnosis random intercept SD (log hazard)", draw = hr_draws$sd_intercept),
+  tibble(panel = "Diagnosis treatment-slope SD (log HR)", draw = hr_draws$sd_tx)
+) |>
+  mutate(
+    panel = factor(
+      panel,
+      levels = c(
+        "Diagnosis random intercept SD (log hazard)",
+        "Diagnosis treatment-slope SD (log HR)"
+      )
+    )
+  ) |>
+  plot_posterior(
+    x_label = "Between-diagnosis standard deviation",
+    reference = NULL,
+    scales = "free"
+  )
+
+save_figure(
+  sd_plot,
+  file.path(figure_dir, "heterogeneity-sd-posterior.png"),
+  height = 5.5
+)
+
+km_fit <- survfit2(
+  Surv(survival_time_days_unrestricted, status_death_unrestricted) ~ tx_plot,
+  data = cohort,
+  conf.type = "log-log"
+)
+
+survival_plot <- plot_km_model(km_fit, curve_summary, x_max = max_follow_up)
+
+save_figure(
+  ggsurvfit_build(survival_plot),
+  file.path(figure_dir, "kaplan-meier-vs-model.png"),
+  height = 6.5
+)
+```
+
+```{r}
+#| label: fig-os-heterogeneity-forest
+#| fig-cap: "Posterior distributions of the treatment hazard ratio (ctDNA versus usual care) overall and by cancer diagnosis. Labels show deaths/participants in the ctDNA and usual-care groups. Slabs: full posterior densities; points: posterior medians; thick and thin intervals: 66% and 99% credible intervals; dashed line: HR = 1; dotted line: HR = 0.8."
+#| fig-alt: "Forest plot of full posterior half-eye densities with posterior medians and 66 and 99 percent credible intervals on a logarithmic hazard-ratio axis for the population average, new-diagnosis predictive effect, and each of 20 cancer diagnoses."
+#| fig-width: 8
+#| fig-height: 10
+#| echo: false
+
+forest_plot
+```
+
+```{r}
+#| label: fig-os-heterogeneity-sd
+#| fig-cap: "Posterior distributions of the between-diagnosis standard deviations for the random intercept and treatment random slope"
+#| fig-alt: "Two half-eye densities above posterior dot plots showing the between-diagnosis standard deviation of the baseline log hazard and the treatment log hazard ratio."
+#| fig-width: 8
+#| fig-height: 5.5
+#| echo: false
+
+sd_plot
+```
+
+```{r}
+#| label: fig-os-heterogeneity-hr
+#| fig-cap: "Posterior distributions of the population-average and new-diagnosis predictive treatment hazard ratios"
+#| fig-alt: "Two half-eye densities above posterior dot plots on a logarithmic hazard-ratio axis with dashed reference line at 1 and dotted line at 0.8."
+#| fig-width: 8
+#| fig-height: 6
+#| echo: false
+
+overall_hr_plot
+```
+
+```{r}
+#| label: fig-os-heterogeneity-survival
+#| fig-cap: "Observed Kaplan–Meier estimates and standardized model survival curves with follow-up to the data lock"
+#| fig-alt: "Survival curves by randomized group with at-risk and cumulative-event counts every 100 days. Dashed Kaplan–Meier curves include censoring marks; solid model curves include 95 percent credible bands."
+#| fig-width: 8
+#| fig-height: 6.5
+#| echo: false
+
+survival_plot
+```
