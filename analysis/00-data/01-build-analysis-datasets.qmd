@@ -425,8 +425,13 @@ stopifnot(
     is.na(therapy_weekly$treatment_line) == (therapy_weekly$treated == 0L),
   "Weekly and participant-level treated days differ." =
     coalesce(therapy_totals$days_treated, 0L) == therapy_totals$cohort_days,
-  "ever_treated must equal days_treated > 0." =
-    cohort$ever_treated == as.integer(cohort$days_treated > 0L),
+  "days_treated must lie within 0 to survival_time_days_unrestricted." =
+    cohort$days_treated >= 0L &
+      cohort$days_treated <= cohort$survival_time_days_unrestricted,
+  "ever_treated must equal n_treatment_lines > 0." =
+    cohort$ever_treated == as.integer(cohort$n_treatment_lines > 0L),
+  "days_treated > 0 requires ever_treated == 1." =
+    cohort$days_treated == 0L | cohort$ever_treated == 1L,
   "second_line_competing_status must agree with the line-2 and death status." =
     cohort$second_line_competing_status == case_when(
       cohort$status_second_line == 1L ~ 1L,

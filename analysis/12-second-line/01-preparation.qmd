@@ -4,7 +4,7 @@ format: html
 ---
 
 - Added analysis: time from random selection to the start of line 2; the SAP endpoint (switch or stop from first-line start) is not analysed
-- Time starts at randomization; follow-up runs to the data lock, no 182-day cap
+- Sequential post-randomization systemic/cellular therapy lines from COMPASS (primary) or MedOnko REDCap (fallback); time starts at randomization with follow-up to the data lock, no 182-day cap
 - Cause-specific second-line hazard: death before line 2 is censoring
 - Composite: first of line 2 or death (time to next treatment or death)
 

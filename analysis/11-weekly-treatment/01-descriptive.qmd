@@ -3,7 +3,8 @@ title: "Weekly treatment — data and descriptive summaries"
 format: html
 ---
 
-- Treated week: any day between the first and last administration of a line; untreated weeks are observed, not missing.
+- Systemic/cellular therapy lines (post-randomization through data lock): COMPASS primary (end = last administration date, capped at follow-up end) and MedOnko REDCap fallback (end = stop date, next-line start, `bsc_date`, or unrestricted follow-up end); untreated weeks are observed, not missing.
+- Day 0 (randomization day) is excluded from `days_treated` and `therapy_weekly`, but post-randomization day-0 therapy counts toward `n_treatment_lines` and `ever_treated` (`ever_treated = 1` with `days_treated = 0` is valid).
 - Follow-up is unrestricted (to death, last known alive or the data lock), as exported; no 182-day cap.
 - State occupancy plots (untreated, treated, dead), weeks 1-26: the death week is dead (as in TAOOH) and death is carried forward to week 26; censored patients leave the denominator.
 
@@ -87,7 +88,9 @@ treatment_data <- treatment_data |>
 stopifnot(
   all(treatment_data$exposure_weeks ==
         ceiling(treatment_data$survival_time_days_unrestricted / 7)),
-  all((treatment_data$weeks_treated > 0) == (treatment_data$ever_treated == 1L))
+  all((treatment_data$weeks_treated > 0) == (treatment_data$days_treated > 0)),
+  all(treatment_data$ever_treated == as.integer(treatment_data$n_treatment_lines > 0L)),
+  all(treatment_data$weeks_treated == 0 | treatment_data$ever_treated == 1L)
 )
 
 write_parquet(
@@ -110,6 +113,7 @@ descriptive_summary <- treatment_data |>
   summarise(
     patients = n(),
     ever_treated = sum(ever_treated),
+    treated_follow_up = sum(weeks_treated > 0),
     with_second_line = sum(n_treatment_lines >= 2),
     follow_up_weeks = sum(exposure_weeks),
     treated_weeks = sum(weeks_treated),
