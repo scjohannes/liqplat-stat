@@ -11,6 +11,7 @@ License: file LICENSE
 Depends:
     R (>= 4.6.1)
 Imports:
+    cmdstanr,
     knitr,
     rmarkdown,
     stanli,
