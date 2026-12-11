@@ -1,0 +1,564 @@
+---
+title: "Weekly treatment — Aalen–Johansen and Bayesian bootstrap"
+format: html
+---
+
+- Added non-parametric multi-state analysis replacing carry-forward proportions with discrete-time Aalen–Johansen state occupancy probabilities (SOPs) and restricted mean time in state (RMTS) for the 3-state trajectory (`Untreated`, `Treated`, `Dead`), with Bayesian bootstrap (`Dirichlet(1, ..., 1)` patient weights) credible intervals.
+- Covariate adjustment uses inverse-probability treatment weights (IPTW) from a logistic propensity score on `age`, `gender`, `stage_binary` (metastasis status), and binary ECOG (`ecog_fstcnt > 1`), re-estimated inside every bootstrap draw. Missing baseline binary ECOG values are replaced by the pooled observed mean across analysed participants, which preserves unbiasedness under randomization without multiple imputation.
+- Partial censored final weeks (`!death_week & days_observed < 7`) are dropped so right-censored participants leave the risk set after their last complete observed week; the week of death counts as `Dead` (as in TAOOH and `01-descriptive.qmd`).
+- Evaluated over the 26-week primary horizon (`config$analysis$horizon_days / 7`) and the 52-week extended horizon, both covariate-adjusted (IPTW) and unadjusted, using the same Dirichlet draws across horizons and adjustment levels so weeks 1–26 agree identically.
+
+```{r}
+#| label: setup
+
+library(mostr)
+library(survival)
+library(ggdist)
+library(arrow)
+library(here)
+library(knitr)
+library(yaml)
+library(tidyverse)
+
+config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "plot-style.R"))
+source(here("R", "covariates.R"))
+source(here("R", "aalen-johansen.R"))
+
+horizon_weeks <- as.integer(config$analysis$horizon_days / 7)
+extended_horizon_weeks <- 52L
+n_draws <- 4000L
+
+results_dir <- here("analysis", "11-weekly-treatment", "results")
+figure_dir <- file.path(results_dir, "figures")
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+
+cohort <- read_parquet(
+  here("analysis", "00-data", "results", "analysis-cohort.parquet")
+)
+therapy_weekly <- read_parquet(
+  here("analysis", "00-data", "results", "analysis-therapy-weekly.parquet")
+)
+```
+
+## Weekly state histories, censoring, and baseline covariates
+
+```{r}
+#| label: build-histories
+
+stopifnot(
+  "Day-0 deaths would have no therapy_weekly rows and must not be silently dropped." =
+    !any(cohort$survival_time_days_unrestricted == 0 & cohort$status_death_unrestricted == 1L)
+)
+
+weekly_base <- therapy_weekly |>
+  left_join(
+    cohort |>
+      select(
+        id, tx, survival_time_days_unrestricted, status_death_unrestricted
+      ),
+    by = "id",
+    relationship = "many-to-one"
+  ) |>
+  mutate(
+    death_week = status_death_unrestricted == 1L &
+      week == ceiling(survival_time_days_unrestricted / 7),
+    partial_censored_week = !death_week & days_observed < 7L
+  )
+
+# Drop partial censored final weeks so censoring occurs cleanly between full weeks.
+weekly_complete <- weekly_base |>
+  filter(!partial_censored_week) |>
+  arrange(id, week) |>
+  mutate(
+    state = case_when(
+      death_week ~ "Dead",
+      treated == 1L ~ "Treated",
+      .default = "Untreated"
+    ),
+    prev = lag(state, default = "Untreated"),
+    .by = id
+  )
+
+patients <- weekly_complete |>
+  distinct(id) |>
+  left_join(
+    cohort |>
+      select(id, tx, age, gender, stage_binary, ecog_fstcnt),
+    by = "id",
+    relationship = "one-to-one"
+  ) |>
+  arrange(id) |>
+  mutate(
+    ecog_binary = derive_ecog_binary(ecog_fstcnt),
+    ecog_binary_imp = coalesce(as.numeric(ecog_binary), mean(ecog_binary, na.rm = TRUE)),
+    gender = factor(gender, levels = c("male", "female"))
+  )
+
+# Verify consecutive weekly rows starting at week 1 with no rows after death
+# and complete covariates for IPTW.
+week_checks <- weekly_complete |>
+  summarise(
+    min_week = min(week),
+    max_week = max(week),
+    n_rows = n(),
+    deaths = sum(death_week),
+    .by = id
+  )
+stopifnot(
+  "Weekly histories must start at week 1 without gaps." =
+    all(week_checks$min_week == 1L & week_checks$max_week == week_checks$n_rows),
+  "At most one death row per participant." = all(week_checks$deaths <= 1L),
+  "Complete IPTW covariates required." =
+    !anyNA(patients[c("age", "gender", "stage_binary", "ecog_binary_imp")])
+)
+```
+
+```{r}
+#| label: tbl-censoring-summary
+#| tbl-cap: "Analysis population, mutually exclusive status partitions at weeks 26 and 52, dropped partial censored weeks, and missing baseline ECOG by randomized group"
+
+censoring_summary <- cohort |>
+  mutate(
+    in_aj = id %in% patients$id,
+    group = group_factor(tx)
+  ) |>
+  left_join(
+    weekly_base |>
+      summarise(
+        had_partial_censored_week = any(partial_censored_week),
+        .by = id
+      ),
+    by = "id"
+  ) |>
+  left_join(
+    weekly_complete |>
+      summarise(
+        last_complete_week = max(week),
+        died_in_complete = any(death_week),
+        .by = id
+      ),
+    by = "id"
+  ) |>
+  summarise(
+    randomized = n(),
+    analysed = sum(in_aj),
+    excluded_day0 = sum(!in_aj & survival_time_days_unrestricted == 0),
+    excluded_week1_partial = sum(!in_aj & survival_time_days_unrestricted > 0),
+    missing_ecog = sum(in_aj & is.na(ecog_fstcnt)),
+    partial_censored_dropped_analysed = sum(in_aj & coalesce(had_partial_censored_week, FALSE)),
+    censored_before_w26 = sum(in_aj & coalesce(!died_in_complete & last_complete_week < horizon_weeks, FALSE)),
+    died_by_w26 = sum(in_aj & coalesce(died_in_complete & last_complete_week <= horizon_weeks, FALSE)),
+    alive_uncensored_w26 = sum(
+      in_aj & coalesce(last_complete_week >= horizon_weeks & !(died_in_complete & last_complete_week <= horizon_weeks), FALSE)
+    ),
+    censored_before_w52 = sum(in_aj & coalesce(!died_in_complete & last_complete_week < extended_horizon_weeks, FALSE)),
+    died_by_w52 = sum(in_aj & coalesce(died_in_complete & last_complete_week <= extended_horizon_weeks, FALSE)),
+    alive_uncensored_w52 = sum(
+      in_aj & coalesce(last_complete_week >= extended_horizon_weeks & !(died_in_complete & last_complete_week <= extended_horizon_weeks), FALSE)
+    ),
+    .by = group
+  ) |>
+  arrange(group)
+
+stopifnot(
+  "Population exclusions must partition randomized participants." =
+    all(censoring_summary$analysed + censoring_summary$excluded_day0 +
+          censoring_summary$excluded_week1_partial == censoring_summary$randomized),
+  "Week-26 counts must partition analysed participants." =
+    all(censoring_summary$censored_before_w26 + censoring_summary$died_by_w26 +
+          censoring_summary$alive_uncensored_w26 == censoring_summary$analysed),
+  "Week-52 counts must partition analysed participants." =
+    all(censoring_summary$censored_before_w52 + censoring_summary$died_by_w52 +
+          censoring_summary$alive_uncensored_w52 == censoring_summary$analysed)
+)
+
+write_parquet(
+  censoring_summary,
+  file.path(results_dir, "aalen-johansen-censoring.parquet"),
+  compression = "zstd"
+)
+
+kable(censoring_summary)
+```
+
+## Aalen–Johansen + Bayesian bootstrap (adjusted and unadjusted)
+
+```{r}
+#| label: run-aalen-johansen
+
+states <- c("Untreated", "Treated", "Dead")
+transitions <- weekly_complete |>
+  select(id, week, prev, state)
+
+ps_formula <- ~ age + gender + stage_binary + ecog_binary_imp
+
+# Shared seed across horizons and adjustment levels ensures weeks 1..26 are
+# identical between the 26-week and 52-week outputs and couples adjusted vs
+# unadjusted on the exact same Dirichlet draws.
+specs <- tribble(
+  ~adjustment,  ~horizon,               ~ps,
+  "adjusted",   horizon_weeks,          ps_formula,
+  "unadjusted", horizon_weeks,          NULL,
+  "adjusted",   extended_horizon_weeks, ps_formula,
+  "unadjusted", extended_horizon_weeks, NULL
+)
+
+aj_runs <- specs |>
+  mutate(
+    result = map2(
+      horizon, ps,
+      \(h, f) {
+        bayesian_bootstrap_aalen_johansen(
+          transitions = transitions,
+          patients = patients,
+          states = states,
+          horizon = h,
+          treated_states = "Treated",
+          ps_formula = f,
+          n_draws = n_draws,
+          seed = config$seeds$supporting + 3605L
+        )
+      }
+    ),
+    survfit_max_diff = map_dbl(result, "survfit_max_diff")
+  )
+
+sop_summary <- aj_runs |>
+  select(adjustment, horizon, result) |>
+  mutate(sop = map(result, "sop_summary")) |>
+  select(-result) |>
+  unnest(sop)
+
+rmts_draws <- aj_runs |>
+  select(adjustment, horizon, result) |>
+  mutate(draws = map(result, "rmts_draws")) |>
+  select(-result) |>
+  unnest(draws)
+
+rmts_summary <- aj_runs |>
+  select(adjustment, horizon, result) |>
+  mutate(summary = map(result, "rmts_summary")) |>
+  select(-result) |>
+  unnest(summary)
+
+# Check zero-sum identity across mutually exclusive states in every draw and
+# exact agreement of weeks 1..26 between the 26-week and 52-week runs.
+zero_sum_check <- rmts_draws |>
+  filter(quantity %in% states) |>
+  summarise(sum_diff = sum(difference), .by = c(adjustment, horizon, draw))
+w26_consistency <- sop_summary |>
+  filter(week <= horizon_weeks) |>
+  pivot_wider(
+    id_cols = c(adjustment, group, state, week),
+    names_from = horizon,
+    values_from = c(point, median, lower_95, upper_95)
+  )
+stopifnot(
+  "RMTS differences across states must sum to 0." =
+    max(abs(zero_sum_check$sum_diff)) < 1e-12,
+  "Weeks 1..26 must agree identically between 26-week and 52-week runs." =
+    max(
+      abs(w26_consistency$point_26 - w26_consistency$point_52),
+      abs(w26_consistency$median_26 - w26_consistency$median_52),
+      abs(w26_consistency$lower_95_26 - w26_consistency$lower_95_52),
+      abs(w26_consistency$upper_95_26 - w26_consistency$upper_95_52)
+    ) < 1e-12
+)
+
+iptw_diag <- aj_runs |>
+  filter(adjustment == "adjusted", horizon == horizon_weeks) |>
+  pull(result) |>
+  pluck(1L, "weight_diagnostics")
+
+write_parquet(
+  sop_summary,
+  file.path(results_dir, "aalen-johansen-sops.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  rmts_draws,
+  file.path(results_dir, "aalen-johansen-rmts-draws.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  rmts_summary,
+  file.path(results_dir, "aalen-johansen-rmts-summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  iptw_diag$balance,
+  file.path(results_dir, "aalen-johansen-iptw-balance.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  iptw_diag$ess,
+  file.path(results_dir, "aalen-johansen-iptw-ess.parquet"),
+  compression = "zstd"
+)
+
+aj_runs |>
+  select(adjustment, horizon, survfit_max_diff) |>
+  kable(digits = 15)
+```
+
+## Diagnostics: IPTW balance, effective sample size, and daily KM mortality check
+
+```{r}
+#| label: tbl-iptw-ess
+#| tbl-cap: "Effective sample size (Kish ESS) and propensity-score range of the IPTW weights by randomized group"
+
+iptw_diag$ess |>
+  mutate(group = group_factor(tx)) |>
+  select(group, n, ess, min_ps, max_ps) |>
+  kable(digits = 3)
+```
+
+```{r}
+#| label: tbl-iptw-balance
+#| tbl-cap: "Baseline covariate means and standardized mean differences (ctDNA − usual care) before and after IPTW weighting"
+
+kable(iptw_diag$balance, digits = 3)
+```
+
+```{r}
+#| label: tbl-km-mortality-check
+#| tbl-cap: "Unadjusted discrete weekly Aalen–Johansen Dead probability vs exact daily Kaplan–Meier mortality at days 182 (week 26) and 364 (week 52)"
+
+km_daily <- survfit(
+  Surv(survival_time_days_unrestricted, status_death_unrestricted) ~ tx,
+  data = cohort
+)
+km_sum <- summary(km_daily, times = c(horizon_weeks * 7L, extended_horizon_weeks * 7L))
+km_check <- tibble(
+  tx = as.integer(str_remove(as.character(km_sum$strata), "tx=")),
+  week = as.integer(km_sum$time / 7L),
+  km_dead_daily = 1 - km_sum$surv
+) |>
+  mutate(group = group_factor(tx)) |>
+  left_join(
+    sop_summary |>
+      filter(
+        adjustment == "unadjusted",
+        horizon == extended_horizon_weeks,
+        state == "Dead",
+        group != "Difference",
+        week %in% c(horizon_weeks, extended_horizon_weeks)
+      ) |>
+      select(group, week, aj_dead_weekly = point),
+    by = c("group", "week")
+  ) |>
+  mutate(diff_pp = 100 * (aj_dead_weekly - km_dead_daily)) |>
+  select(week, group, km_dead_daily, aj_dead_weekly, diff_pp) |>
+  arrange(week, group)
+
+kable(km_check, digits = 3)
+```
+
+## Results
+
+```{r}
+#| label: tbl-aj-rmts
+#| tbl-cap: "Aalen–Johansen Bayesian bootstrap (IPTW-adjusted and unadjusted): restricted mean weeks in state and while-alive treated fraction (posterior medians, SDs, and 95% credible intervals)"
+
+kable(rmts_summary, digits = 3)
+```
+
+```{r}
+#| label: build-sop-data
+
+# Empirical (observed) weekly SOPs using the carry-forward definition from
+# 01-descriptive.qmd (death carried forward; censored participants leave the
+# denominator; no credible intervals).
+empirical_sops <- function(max_week) {
+  alive_weeks <- weekly_base |>
+    filter(week <= max_week) |>
+    mutate(state = case_when(
+      death_week ~ "Dead",
+      treated == 1L ~ "Treated",
+      .default = "Untreated"
+    ))
+
+  dead_weeks <- alive_weeks |>
+    filter(death_week, week < max_week) |>
+    reframe(
+      week = seq.int(week + 1L, max_week),
+      state = "Dead",
+      .by = c(id, tx)
+    )
+
+  bind_rows(
+    alive_weeks |> select(id, tx, week, state),
+    dead_weeks
+  ) |>
+    mutate(
+      tx = group_factor(tx),
+      state = factor(state, levels = states)
+    ) |>
+    count(tx, week, state, .drop = FALSE) |>
+    mutate(estimate = n / sum(n), .by = c(tx, week)) |>
+    transmute(
+      tx,
+      time = week,
+      state,
+      estimate,
+      conf.low = NA_real_,
+      conf.high = NA_real_
+    )
+}
+
+aj_sop_plot_data <- function(adj, h) {
+  sop_summary |>
+    filter(adjustment == adj, horizon == h, group != "Difference") |>
+    transmute(
+      tx = factor(as.character(group), levels = c("ctDNA", "Usual care")),
+      time = week,
+      state = factor(as.character(state), levels = states),
+      estimate = median,
+      conf.low = lower_95,
+      conf.high = upper_95
+    )
+}
+
+style_sop_plot <- function(plot, x_breaks) {
+  plot +
+    scale_colour_state() +
+    scale_fill_state() +
+    scale_linetype_group() +
+    scale_x_continuous(breaks = x_breaks) +
+    guides(
+      linetype = guide_legend(override.aes = list(fill = NA))
+    ) +
+    labs(
+      x = "Week after random selection",
+      y = "State occupancy probability",
+      colour = "State",
+      fill = "State",
+      linetype = NULL,
+      title = NULL
+    )
+}
+```
+
+```{r}
+#| label: fig-aj-sops-26
+#| fig-cap: "IPTW-adjusted Aalen–Johansen state occupancy probabilities over weeks 1–26. Colours identify the three states, line types identify randomized groups, and ribbons show 95% Bayesian bootstrap credible intervals."
+#| fig-alt: "Line chart of IPTW-adjusted Aalen-Johansen state occupancy probabilities over weeks 1 to 26. Colours distinguish Untreated, Treated, and Dead; solid lines show ctDNA and dashed lines usual care; ribbons show 95 percent credible intervals."
+#| fig-width: 8
+#| fig-height: 5
+
+sop_26_plot <- aj_sop_plot_data("adjusted", horizon_weeks) |>
+  plot_sops(time_var = "time", facet_var = NULL, linetype_var = "tx") |>
+  style_sop_plot(x_breaks = c(0, 10, 20, 26))
+
+save_figure(
+  sop_26_plot,
+  file.path(figure_dir, "aj-3state-sops-26.png"),
+  height = 5
+)
+
+sop_26_plot
+```
+
+```{r}
+#| label: fig-aj-sops-52
+#| fig-cap: "IPTW-adjusted Aalen–Johansen state occupancy probabilities over weeks 1–52. Colours identify the three states, line types identify randomized groups, and ribbons show 95% Bayesian bootstrap credible intervals."
+#| fig-alt: "Line chart of IPTW-adjusted Aalen-Johansen state occupancy probabilities over weeks 1 to 52. Colours distinguish Untreated, Treated, and Dead; solid lines show ctDNA and dashed lines usual care; ribbons show 95 percent credible intervals."
+#| fig-width: 8
+#| fig-height: 5
+
+sop_52_plot <- aj_sop_plot_data("adjusted", extended_horizon_weeks) |>
+  plot_sops(time_var = "time", facet_var = NULL, linetype_var = "tx") |>
+  style_sop_plot(x_breaks = seq(0, 52, by = 13))
+
+save_figure(
+  sop_52_plot,
+  file.path(figure_dir, "aj-3state-sops-52.png"),
+  height = 5
+)
+
+sop_52_plot
+```
+
+```{r}
+#| label: fig-aj-observed-vs-model-26
+#| fig-cap: "Observed (carry-forward, no intervals) and IPTW-adjusted Aalen–Johansen (with 95% Bayesian bootstrap credible intervals) state occupancy probabilities over weeks 1–26."
+#| fig-alt: "Two side-by-side panels over weeks 1 to 26: Observed state occupancy probabilities without bands on the left, and IPTW-adjusted Aalen-Johansen state occupancy probabilities with 95 percent credible bands on the right. Colours identify states and line types identify randomized groups."
+#| fig-width: 8
+#| fig-height: 5
+
+sop_panels <- c("Observed", "Aalen–Johansen (IPTW)")
+
+observed_vs_aj_26_plot <- bind_rows(
+  empirical_sops(horizon_weeks) |> mutate(source = sop_panels[1]),
+  aj_sop_plot_data("adjusted", horizon_weeks) |> mutate(source = sop_panels[2])
+) |>
+  mutate(source = factor(source, levels = sop_panels)) |>
+  plot_sops(time_var = "time", facet_var = "source", linetype_var = "tx") |>
+  style_sop_plot(x_breaks = c(0, 10, 20, 26))
+
+save_figure(
+  observed_vs_aj_26_plot,
+  file.path(figure_dir, "aj-3state-observed-vs-model-26.png"),
+  height = 5
+)
+
+observed_vs_aj_26_plot
+```
+
+```{r}
+#| label: fig-aj-observed-vs-model-52
+#| fig-cap: "Observed (carry-forward, no intervals) and IPTW-adjusted Aalen–Johansen (with 95% Bayesian bootstrap credible intervals) state occupancy probabilities over weeks 1–52."
+#| fig-alt: "Two side-by-side panels over weeks 1 to 52: Observed state occupancy probabilities without bands on the left, and IPTW-adjusted Aalen-Johansen state occupancy probabilities with 95 percent credible bands on the right. Colours identify states and line types identify randomized groups."
+#| fig-width: 8
+#| fig-height: 5
+
+observed_vs_aj_52_plot <- bind_rows(
+  empirical_sops(extended_horizon_weeks) |> mutate(source = sop_panels[1]),
+  aj_sop_plot_data("adjusted", extended_horizon_weeks) |> mutate(source = sop_panels[2])
+) |>
+  mutate(source = factor(source, levels = sop_panels)) |>
+  plot_sops(time_var = "time", facet_var = "source", linetype_var = "tx") |>
+  style_sop_plot(x_breaks = seq(0, 52, by = 13))
+
+save_figure(
+  observed_vs_aj_52_plot,
+  file.path(figure_dir, "aj-3state-observed-vs-model-52.png"),
+  height = 5
+)
+
+observed_vs_aj_52_plot
+```
+
+```{r}
+#| label: fig-aj-rmts-26
+#| fig-cap: "Aalen–Johansen Bayesian bootstrap (26 weeks), IPTW-adjusted vs unadjusted: posterior differences in restricted mean weeks in state (ctDNA − usual care). Thick and thin lines show 66% and 95% credible intervals."
+#| fig-alt: "Grid of posterior half-eye and dot plots comparing IPTW-adjusted and unadjusted 26-week differences in restricted mean weeks Untreated, Treated, and Dead (ctDNA minus usual care), with a dashed line at zero."
+#| fig-width: 8
+#| fig-height: 6.5
+
+adjustment_labels <- c(
+  adjusted = "Adjusted (IPTW)",
+  unadjusted = "Unadjusted"
+)
+
+rmts_26_plot <- rmts_draws |>
+  filter(horizon == horizon_weeks, quantity %in% states) |>
+  mutate(
+    state = factor(quantity, levels = states),
+    adjustment = factor(adjustment_labels[adjustment], levels = adjustment_labels),
+    draw = difference
+  ) |>
+  plot_posterior(
+    x_label = "Difference in restricted mean weeks over 26 weeks (ctDNA − usual care)"
+  ) +
+  facet_grid(state ~ adjustment)
+
+save_figure(
+  rmts_26_plot,
+  file.path(figure_dir, "aj-3state-rmts-diff-26.png"),
+  height = 6.5
+)
+
+rmts_26_plot
+```
