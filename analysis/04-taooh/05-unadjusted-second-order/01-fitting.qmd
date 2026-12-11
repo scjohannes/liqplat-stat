@@ -22,6 +22,7 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "markov.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 results_dir <- here("analysis", "04-taooh", "05-unadjusted-second-order", "results")
@@ -31,11 +32,6 @@ dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(stan_dx_dir, recursive = TRUE, showWarnings = FALSE)
 
 model_path <- here(model_dir, "model-01.rds")
-
-# A small number of divergences is retained for review rather than causing an
-# automatic full refit. Twenty or more divergences still trigger the retry.
-taooh_diagnostic_thresholds <- config$diagnostics
-taooh_diagnostic_thresholds$max_divergent_transitions <- 19L
 
 treatment_prior <- list(
   c1 = list(tx = 1),
@@ -71,8 +67,6 @@ if (!file.exists(model_path)) {
 
   model_formula <- y ~ tx + rms::rcs(week, 4) + yprev + ypprev +
     week %ia% yprev + week %ia% ypprev + cluster(id)
-  # The +100 offset keeps the seed apart from the adjusted fits.
-  fit_seed <- config$seeds$taooh + 100L
 
   fit <- tryCatch(
     mostm(
@@ -81,16 +75,20 @@ if (!file.exists(model_path)) {
       engine = "blrm",
       id_var = "id",
       time_var = "week",
+      p_var = "yprev",
+      p2_var = "ypprev",
+      absorb = 5L,
       pcontrast = treatment_prior,
-      chains = config$markov$chains,
-      iter = config$markov$iterations,
-      warmup = config$markov$warmup,
+      chains = config$mcmc$chains,
+      iter = config$mcmc$iterations,
+      warmup = config$mcmc$warmup,
       refresh = 1,
       backend = "cmdstan",
       loo = FALSE,
       sampling.args = list(
-        seed = fit_seed,
-        parallel_chains = config$markov$chains
+        seed = analysis_seed("taooh-unadjusted", "fit", imputation = 0L, retry = 0L),
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = config$mcmc$adapt_delta
       )
     ),
     error = identity
@@ -100,7 +98,7 @@ if (!file.exists(model_path)) {
     NULL
   } else {
     tryCatch(
-      markov_diagnostics(fit, taooh_diagnostic_thresholds),
+      markov_diagnostics(fit, config$diagnostics),
       error = function(error) NULL
     )
   }
@@ -112,19 +110,23 @@ if (!file.exists(model_path)) {
       engine = "blrm",
       id_var = "id",
       time_var = "week",
+      p_var = "yprev",
+      p2_var = "ypprev",
+      absorb = 5L,
       pcontrast = treatment_prior,
-      chains = config$markov$chains,
-      iter = config$markov$retry_iterations,
-      warmup = config$markov$retry_iterations / 2L,
+      chains = config$mcmc$chains,
+      iter = config$mcmc$retry_iterations,
+      warmup = config$mcmc$retry_warmup,
       refresh = 0L,
       backend = "cmdstan",
       loo = FALSE,
       sampling.args = list(
-        seed = fit_seed + 500000L,
-        parallel_chains = config$markov$chains
+        seed = analysis_seed("taooh-unadjusted", "fit", imputation = 0L, retry = 1L),
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = config$mcmc$retry_adapt_delta
       )
     )
-    diagnostics <- markov_diagnostics(fit, taooh_diagnostic_thresholds)
+    diagnostics <- markov_diagnostics(fit, config$diagnostics)
   }
 
   if (!isTRUE(fit$pppo == 0L) || !is.null(fit$cppo)) {
@@ -134,6 +136,8 @@ if (!file.exists(model_path)) {
 
   saveRDS(fit, model_path, compress = "xz")
 }
+
+options(datadist = NULL)
 ```
 
 ## Convergence
@@ -143,7 +147,7 @@ if (!file.exists(model_path)) {
 #| echo: false
 
 fit <- readRDS(model_path)
-diagnostics <- markov_diagnostics(fit, taooh_diagnostic_thresholds)
+diagnostics <- markov_diagnostics(fit, config$diagnostics)
 assert_markov_diagnostics(diagnostics)
 
 write_parquet(
@@ -169,10 +173,11 @@ save_figure(
 
 tibble(
   iterations = fit$iter,
-  refitted = fit$iter > config$markov$iterations,
+  refitted = fit$iter > config$mcmc$iterations,
   maximum_rhat = max(diagnostics$summary$rhat, na.rm = TRUE),
   minimum_ess_bulk = min(diagnostics$summary$ess_bulk, na.rm = TRUE),
   minimum_ess_tail = min(diagnostics$summary$ess_tail, na.rm = TRUE),
+  sigmag_max_rhat = diagnostics$sigmag_max_rhat,
   divergent_transitions = diagnostics$divergent_transitions,
   min_bfmi = diagnostics$min_bfmi
 ) |>

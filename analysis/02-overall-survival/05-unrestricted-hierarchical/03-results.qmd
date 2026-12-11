@@ -23,6 +23,8 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "05-unrestricted-hierarchical", "results"
@@ -36,6 +38,7 @@ fixed_dir <- here(
 )
 
 indices <- seq_len(config$imputation$m_supporting)
+n_draws <- as.integer(config$posterior_draws$supporting)
 
 datasets <- readRDS(file.path(results_dir, "completed-datasets.rds"))
 models <- map(indices, \(index) {
@@ -51,8 +54,6 @@ models <- map(indices, \(index) {
 
 diagnostics <- map(indices, \(index) {
   model <- models[[index]]
-  parameters <- summarise_draws(as_draws_array(model))
-  sampler <- rstan::get_sampler_params(model$stanfit, inc_warmup = FALSE)
   expected <- datasets[[index]] |>
     filter(survival_time_days_unrestricted > 0)
 
@@ -66,36 +67,28 @@ diagnostics <- map(indices, \(index) {
       model$data$status_death_unrestricted,
       expected$status_death_unrestricted
     ),
-    all(
-      as.character(datasets[[index]]$diagnosis) %in%
-        as.character(model$data$diagnosis)
-    ),
+    "Every diagnosis in the standardization cohort must appear in the fitting data." =
+      all(
+        as.character(datasets[[index]]$diagnosis) %in%
+          as.character(model$data$diagnosis)
+      ),
     identical(model$cnms$diagnosis, "(Intercept)"),
     length(grep("^Sigma", colnames(as.matrix(model)))) == 1L
   )
 
-  tibble(
-    imputation = index,
-    participants = nrow(model$data),
-    max_rhat = max(parameters$rhat, na.rm = TRUE),
-    min_ess_bulk = min(parameters$ess_bulk, na.rm = TRUE),
-    min_ess_tail = min(parameters$ess_tail, na.rm = TRUE),
-    divergences = sum(map_dbl(sampler, \(x) sum(x[, "divergent__"]))),
-    treedepth_hits = sum(map_dbl(sampler, \(x) sum(x[, "treedepth__"] >= 10))),
-    min_bfmi = min(map_dbl(sampler, \(x) {
-      mean(diff(x[, "energy__"])^2) / var(x[, "energy__"])
-    }))
-  )
+  stan_fit_diagnostics(model, thresholds = config$diagnostics) |>
+    as_tibble() |>
+    mutate(
+      imputation = index,
+      participants = nrow(model$data),
+      .before = 1
+    )
 }) |>
   list_rbind()
 
 stopifnot(
-  all(diagnostics$max_rhat <= config$diagnostics$max_rhat),
-  all(diagnostics$min_ess_bulk >= config$diagnostics$min_ess_bulk),
-  all(diagnostics$min_ess_tail >= config$diagnostics$min_ess_tail),
-  all(diagnostics$divergences == 0),
-  all(diagnostics$treedepth_hits == 0),
-  all(diagnostics$min_bfmi >= config$diagnostics$min_bfmi)
+  "Hierarchical unrestricted OS fits failed convergence diagnostics." =
+    all(diagnostics$passed)
 )
 ```
 
@@ -106,20 +99,29 @@ stopifnot(
 #| include: false
 
 hr_draws <- map(indices, \(index) {
-  set.seed(4300L + index)
+  coef_draws <- as.matrix(models[[index]], pars = "tx")
+  selected <- stratified_draw_indices(
+    nrow(coef_draws),
+    models[[index]]$stanfit@sim$chains,
+    n_draws
+  )
 
   tibble(
     imputation = index,
-    draw = 1:1000,
-    hazard_ratio = sample(exp(as.matrix(models[[index]], pars = "tx")), 1000L)
+    draw = seq_len(n_draws),
+    hazard_ratio = exp(coef_draws[selected, 1L])
   )
 }) |>
   list_rbind()
 
 stopifnot(
-  nrow(hr_draws) == 1000L * config$imputation$m_supporting,
-  all(count(hr_draws, imputation)$n == 1000L)
+  nrow(hr_draws) == n_draws * config$imputation$m_supporting,
+  all(count(hr_draws, imputation)$n == n_draws)
 )
+
+mc_diagnostics <- estimand_mc_diagnostics(hr_draws$hazard_ratio) |>
+  as_tibble() |>
+  mutate(estimand = "hazard_ratio", .before = 1)
 
 hr_summary <- hr_draws |>
   summarise(
@@ -148,8 +150,12 @@ curves <- map(indices, \(index) {
     datasets[[index]],
     horizon = max_follow_up,
     n_points = 200L,
-    n_draws = 1000L,
-    seed = 4300L + index
+    n_draws = n_draws,
+    seed = analysis_seed(
+      "02-overall-survival/05-unrestricted-hierarchical",
+      "curves",
+      imputation = index
+    )
   ) |>
     mutate(imputation = index)
 }) |>
@@ -172,6 +178,11 @@ curve_summary <- curves |>
 #| include: false
 
 checks <- map(indices, \(index) {
+  check_seed <- analysis_seed(
+    "02-overall-survival/05-unrestricted-hierarchical",
+    "prediction-checks",
+    imputation = index
+  )
   newdata <- datasets[[index]] |>
     mutate(tx = 1)
 
@@ -183,7 +194,7 @@ checks <- map(indices, \(index) {
     standardise = FALSE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4301L
+    seed = check_seed
   )[[1]]
 
   standardized <- posterior_survfit_compatible(
@@ -194,7 +205,7 @@ checks <- map(indices, \(index) {
     standardise = TRUE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4301L
+    seed = check_seed
   )[[1]]
 
   error <- max(abs(rowMeans(individual) - as.numeric(standardized)))
@@ -214,7 +225,7 @@ checks <- map(indices, \(index) {
     standardise = FALSE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4301L
+    seed = check_seed
   )[[1]]
 
   diagnosis_contrast <- max(apply(predictions, 1, \(x) diff(range(x))))
@@ -308,6 +319,11 @@ write_parquet(
 write_parquet(
   curves,
   file.path(results_dir, "standardized-survival-draws.parquet")
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
+  compression = "zstd"
 )
 ```
 

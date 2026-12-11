@@ -5,8 +5,9 @@
 
 # Mean, median, SD and quantiles of a vector of posterior draws. Accepts a
 # numeric vector, a one-column matrix, or a data frame with a `value_col`
-# column. Non-finite draws are dropped. Quantiles use type 8 (approximately
-# median-unbiased), so they differ slightly from the quantile() default.
+# column. Stops if any draw is missing or non-finite. Quantiles use type 8
+# (approximately median-unbiased), so they differ slightly from the quantile()
+# default.
 summarize_posterior_draws <- function(draws,
                                       value_col = "estimate",
                                       probs = c(0.025, 0.5, 0.975)) {
@@ -20,8 +21,10 @@ summarize_posterior_draws <- function(draws,
     stop("Posterior draws must be numeric or contain `", value_col, "`.")
   }
 
-  values <- values[is.finite(values)]
-  if (length(values) == 0L) stop("Posterior draws contain no finite values.")
+  if (length(values) == 0L) stop("Posterior draws must not be empty.")
+  if (any(!is.finite(values))) {
+    stop("Posterior draws contain missing or non-finite values.")
+  }
 
   quantiles <- quantile(values, probs = probs, names = FALSE, type = 8)
   names(quantiles) <- paste0("q", formatC(probs * 100, format = "fg", digits = 3))
@@ -36,8 +39,8 @@ summarize_posterior_draws <- function(draws,
 }
 
 
-# Posterior probability that the estimand is above (or below) `threshold`,
-# computed over the finite draws.
+# Posterior probability that the estimand is above (or below) `threshold`.
+# Stops if any draw is missing or non-finite.
 posterior_probability <- function(draws,
                                   threshold = 0,
                                   direction = c("greater", "less"),
@@ -54,8 +57,10 @@ posterior_probability <- function(draws,
     stop("Posterior draws must be numeric or contain `", value_col, "`.")
   }
 
-  values <- values[is.finite(values)]
-  if (length(values) == 0L) stop("Posterior draws contain no finite values.")
+  if (length(values) == 0L) stop("Posterior draws must not be empty.")
+  if (any(!is.finite(values))) {
+    stop("Posterior draws contain missing or non-finite values.")
+  }
 
   if (direction == "greater") {
     mean(values > threshold)

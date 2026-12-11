@@ -1,13 +1,17 @@
 # Render all LIQPLAT analysis notebooks in dependency order.
 #
 #   Rscript scripts/run-all.R                              # everything
+#   Rscript scripts/run-all.R --clean                      # wipe all results/ first
 #   Rscript scripts/run-all.R --from analysis/04-taooh     # from the first match on
 #   Rscript scripts/run-all.R --only analysis/09-imaging   # only matching notebooks
+#   Rscript scripts/run-all.R --only analysis/09-imaging --clean
 #
-# --from and --only take a path prefix. Notebooks inside a folder run in file
-# name order; the order of the folders below encodes the dependencies between
-# analyses. Imputations and model fits are cached in each analysis's results/
-# folder: delete that folder to recompute them.
+# --from and --only take a path prefix; --clean removes matching results/
+# directories before rendering (all analysis/**/results when used alone).
+# Notebooks inside a folder run in file name order; the order of the folders
+# below encodes the dependencies between analyses. Imputations and model fits
+# are cached in each analysis's results/ folder: pass --clean or delete that
+# folder to recompute them.
 
 if (getRversion() != "4.6.1") {
   stop("LIQPLAT requires R 4.6.1; this is R ", getRversion(), ".")
@@ -75,8 +79,12 @@ stopifnot(all(file.exists(here(notebooks))), !anyDuplicated(notebooks))
 args <- commandArgs(trailingOnly = TRUE)
 option_value <- function(name) {
   position <- match(name, args)
-  if (is.na(position)) NULL else args[[position + 1L]]
+  if (is.na(position)) return(NULL)
+  if (position >= length(args)) stop("Option ", name, " requires a value.")
+  args[[position + 1L]]
 }
+
+clean <- "--clean" %in% args
 
 from <- option_value("--from")
 if (!is.null(from)) {
@@ -89,6 +97,35 @@ only <- option_value("--only")
 if (!is.null(only)) {
   notebooks <- notebooks[startsWith(notebooks, only)]
   if (length(notebooks) == 0L) stop("No notebook matches --only ", only)
+}
+
+if (clean) {
+  results_dirs <- if (is.null(from) && is.null(only)) {
+    all_dirs <- list.dirs(here("analysis"), recursive = TRUE, full.names = TRUE)
+    all_dirs[basename(all_dirs) == "results"]
+  } else {
+    unique(file.path(here(dirname(notebooks)), "results"))
+  }
+  results_dirs <- sort(unique(results_dirs[dir.exists(results_dirs)]))
+
+  if (length(results_dirs) == 0L) {
+    message("Clean requested: no existing results/ directories matched.")
+  } else {
+    project_root <- paste0(normalizePath(here(), winslash = "/", mustWork = TRUE), "/")
+    for (dir_path in results_dirs) {
+      status <- unlink(dir_path, recursive = TRUE, force = TRUE)
+      if (status != 0L || dir.exists(dir_path)) {
+        stop("Failed to remove results directory: ", dir_path)
+      }
+      rel_path <- sub(
+        project_root,
+        "",
+        normalizePath(dir_path, winslash = "/", mustWork = FALSE),
+        fixed = TRUE
+      )
+      message("Cleaned ", rel_path)
+    }
+  }
 }
 
 # Quarto renders with this R and the Rtools45 compiler path. Sorting uses the

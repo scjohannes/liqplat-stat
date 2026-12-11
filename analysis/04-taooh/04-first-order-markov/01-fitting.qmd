@@ -19,6 +19,7 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "markov.R"))
+source(here("R", "seeds.R"))
 
 indices <- seq_len(config$imputation$m_supporting)
 
@@ -26,11 +27,6 @@ imputation_dir <- here("analysis", "04-taooh", "results", "imputations")
 results_dir <- here("analysis", "04-taooh", "04-first-order-markov", "results")
 model_dir <- here(results_dir, "models")
 dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
-
-# A small number of divergences is retained for review rather than causing an
-# automatic full refit. Twenty or more divergences still trigger the retry.
-taooh_diagnostic_thresholds <- config$diagnostics
-taooh_diagnostic_thresholds$max_divergent_transitions <- 19L
 
 treatment_prior <- list(
   c1 = list(tx = 1),
@@ -65,7 +61,6 @@ for (index in indices) {
     week %ia% yprev +
     ecog_fstcnt + diagnosis + rms::rcs(albumin, 3) +
     rms::rcs(c_reactive_protein, 3) + cluster(id)
-  fit_seed <- config$seeds$supporting + (index - 1L) * 1000L + 2000L
 
   fit <- tryCatch(
     mostm(
@@ -74,16 +69,19 @@ for (index in indices) {
       engine = "blrm",
       id_var = "id",
       time_var = "week",
+      p_var = "yprev",
+      absorb = 5L,
       pcontrast = treatment_prior,
-      chains = config$markov$chains,
-      iter = config$markov$iterations,
-      warmup = config$markov$warmup,
+      chains = config$mcmc$chains,
+      iter = config$mcmc$iterations,
+      warmup = config$mcmc$warmup,
       refresh = 1,
       backend = "cmdstan",
       loo = FALSE,
       sampling.args = list(
-        seed = fit_seed,
-        parallel_chains = config$markov$chains
+        seed = analysis_seed("taooh-first-order", "fit", imputation = index, retry = 0L),
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = config$mcmc$adapt_delta
       )
     ),
     error = identity
@@ -93,7 +91,7 @@ for (index in indices) {
     NULL
   } else {
     tryCatch(
-      markov_diagnostics(fit, taooh_diagnostic_thresholds),
+      markov_diagnostics(fit, config$diagnostics),
       error = function(error) NULL
     )
   }
@@ -105,19 +103,22 @@ for (index in indices) {
       engine = "blrm",
       id_var = "id",
       time_var = "week",
+      p_var = "yprev",
+      absorb = 5L,
       pcontrast = treatment_prior,
-      chains = config$markov$chains,
-      iter = config$markov$retry_iterations,
-      warmup = config$markov$retry_iterations / 2L,
+      chains = config$mcmc$chains,
+      iter = config$mcmc$retry_iterations,
+      warmup = config$mcmc$retry_warmup,
       refresh = 0L,
       backend = "cmdstan",
       loo = FALSE,
       sampling.args = list(
-        seed = fit_seed + 500000L,
-        parallel_chains = config$markov$chains
+        seed = analysis_seed("taooh-first-order", "fit", imputation = index, retry = 1L),
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = config$mcmc$retry_adapt_delta
       )
     )
-    diagnostics <- markov_diagnostics(fit, taooh_diagnostic_thresholds)
+    diagnostics <- markov_diagnostics(fit, config$diagnostics)
   }
 
   if (!isTRUE(fit$pppo == 0L) || !is.null(fit$cppo)) {
@@ -127,4 +128,6 @@ for (index in indices) {
 
   saveRDS(fit, model_path, compress = "xz")
 }
+
+options(datadist = NULL)
 ```

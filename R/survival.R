@@ -83,6 +83,17 @@ posterior_standardized_survival_draws <- function(model,
     seed <- as.integer(seed)
     if (is.na(seed)) stop("`seed` must be an integer.")
   }
+  if (!is.null(model$stanfit) && !is.null(model$stanfit@sim)) {
+    sim <- model$stanfit@sim
+    available_draws <- as.integer(sum(sim$n_save - sim$warmup2))
+    if (length(available_draws) == 1L && !is.na(available_draws) &&
+        available_draws > 0L && n_draws > available_draws) {
+      stop(
+        "Requested ", n_draws, " draws, but the survival fit only has ",
+        available_draws, " post-warmup draws."
+      )
+    }
+  }
 
   map(c(0, 1), function(treatment) {
     newdata <- data
@@ -130,7 +141,17 @@ posterior_standardized_survival_draws <- function(model,
     }
     if (nrow(survival) < 1L) stop("Standardized survival curves contain no draws.")
     if (nrow(survival) > n_draws) {
-      survival <- survival[seq_len(n_draws), , drop = FALSE]
+      keep_idx <- as.integer(round(seq(1, nrow(survival), length.out = n_draws)))
+      survival <- survival[keep_idx, , drop = FALSE]
+    }
+    if (nrow(survival) != n_draws) {
+      stop(
+        "Expected ", n_draws, " standardized survival draws, got ",
+        nrow(survival), "."
+      )
+    }
+    if (any(!is.finite(survival))) {
+      stop("Standardized survival curves contain non-finite probabilities.")
     }
 
     data.frame(
@@ -254,15 +275,15 @@ compute_rmst_draws <- function(curves,
 # scale. Durations in the export already encode the calendar data lock;
 # potential_follow_up_days is capped at death for participants who died.
 # Adds origin_date, follow_up_limit, extends_recorded_follow_up,
-# after_follow_up_limit, event_or_censor_date, event_first,
-# event_death_before_first, event_composite, censor_reason, time_days,
-# exclusion_reason, in_analysis and data_lock; tx becomes numeric 0/1 and the
-# event date column becomes a Date.
+# after_follow_up_limit, post_mortem_event_date, event_on_randomization_day,
+# event_or_censor_date, event_first, event_death_before_first,
+# event_composite, censor_reason, time_days, exclusion_reason, in_analysis
+# and data_lock; tx becomes numeric 0/1 and the event date column becomes a Date.
 derive_dated_event_endpoints <- function(cohort,
                                          event_date_col,
                                          event_indicator_col = NULL,
                                          event_label = "event",
-                                         data_lock = "2026-09-05") {
+                                         data_lock = NULL) {
   # 0/1 indicator (numeric or character/factor labels) -> numeric 0/1.
   validate_binary <- function(x, field_name) {
     values <- suppressWarnings(as.numeric(as.character(x)))
@@ -297,9 +318,14 @@ derive_dated_event_endpoints <- function(cohort,
     out
   }
 
-  if (!identical(as.character(data_lock), "2026-09-05")) {
-    stop("Follow-up must use the 2026-09-05 export lock.")
+  if (is.null(data_lock) || length(data_lock) != 1L) {
+    stop("`data_lock` must be a single non-missing date.")
   }
+  parsed_data_lock <- parse_analysis_date(
+    data_lock,
+    "data_lock",
+    allow_missing = FALSE
+  )
   required <- c(
     "id",
     "tx",
@@ -338,12 +364,19 @@ derive_dated_event_endpoints <- function(cohort,
   out[[event_date_col]] <- parse_analysis_date(out[[event_date_col]], event_date_col)
   event_date <- out[[event_date_col]]
 
-  if (!is.null(event_indicator_col) && event_indicator_col %in% names(out) &&
-      any(out[[event_indicator_col]] == 1 & is.na(event_date), na.rm = TRUE)) {
-    stop(
-      "A recorded ", event_label, " event has no ", event_label,
-      " date; resolve it before analysis."
-    )
+  if (!is.null(event_indicator_col) && event_indicator_col %in% names(out)) {
+    if (any(out[[event_indicator_col]] == 1 & is.na(event_date), na.rm = TRUE)) {
+      stop(
+        "A recorded ", event_label, " event has no ", event_label,
+        " date; resolve it before analysis."
+      )
+    }
+    if (any(out[[event_indicator_col]] == 0 & !is.na(event_date), na.rm = TRUE)) {
+      stop(
+        "A non-event ", event_label, " record has a ", event_label,
+        " date; resolve it before analysis."
+      )
+    }
   }
 
   # End of observation: death or last follow-up, whichever is first.
@@ -368,6 +401,11 @@ derive_dated_event_endpoints <- function(cohort,
   out$extends_recorded_follow_up[is.na(out$extends_recorded_follow_up)] <- FALSE
   out$after_follow_up_limit <- !is.na(event_date) &
     event_date > out$follow_up_limit
+  out$post_mortem_event_date <- !is.na(event_date) &
+    !is.na(death_end) &
+    event_date > death_end
+  out$event_on_randomization_day <- event_observed &
+    event_date == out$origin_date
 
   out$event_or_censor_date <- observed_end
   out$event_or_censor_date[event_observed] <- event_date[event_observed]
@@ -380,12 +418,15 @@ derive_dated_event_endpoints <- function(cohort,
     .default = "end_of_observed_follow_up"
   )
   out$time_days <- as.numeric(out$event_or_censor_date - out$origin_date)
+  # Keep exclusion_reason strings compatible with downstream notebooks and
+  # report lookup tables; day-0 events are distinguished by
+  # `event_on_randomization_day`.
   out$exclusion_reason <- case_when(
     event_observed & event_date < out$origin_date ~ "event_before_randomization",
     out$time_days <= 0 ~ "no_positive_follow_up",
     .default = "included"
   )
   out$in_analysis <- out$exclusion_reason == "included"
-  out$data_lock <- as.character(data_lock)
+  out$data_lock <- format(parsed_data_lock, "%Y-%m-%d")
   out
 }

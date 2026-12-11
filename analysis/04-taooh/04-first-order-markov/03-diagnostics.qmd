@@ -20,6 +20,7 @@ library(tidyverse)
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "markov.R"))
 source(here("R", "taooh.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 indices <- seq_len(config$imputation$m_supporting)
@@ -34,10 +35,6 @@ stan_dx_dir <- here(results_dir, "stan-dx")
 figure_dir <- here(results_dir, "figures")
 dir.create(stan_dx_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
-
-# Same thresholds as in fitting: up to 19 divergent transitions are accepted.
-taooh_diagnostic_thresholds <- config$diagnostics
-taooh_diagnostic_thresholds$max_divergent_transitions <- 19L
 ```
 
 ## Convergence summaries
@@ -49,7 +46,7 @@ taooh_diagnostic_thresholds$max_divergent_transitions <- 19L
 diagnostics_table <- indices |>
   map(\(index) {
     model <- readRDS(here(model_dir, sprintf("model-%02d.rds", index)))
-    diagnostics <- markov_diagnostics(model, taooh_diagnostic_thresholds)
+    diagnostics <- markov_diagnostics(model, config$diagnostics)
     assert_markov_diagnostics(diagnostics)
 
     as.data.frame(diagnostics$summary) |>
@@ -112,7 +109,7 @@ empirical_data <- read_parquet(
   group_by(id) |>
   mutate(
     y = as.integer(y_taooh),
-    yprev = lag(y)
+    yprev = if_else(week - lag(week) == 1L, lag(y), NA_integer_)
   ) |>
   ungroup() |>
   filter(between(week, 1L, horizon_weeks)) |>
@@ -125,7 +122,7 @@ empirical_data <- read_parquet(
 model <- readRDS(here(model_dir, "model-01.rds"))
 
 diagnostic_times <- c(1L, 3L, 6L, 9L, 12L, 16L, 20L, 24L, 26L)
-diagnostic_seed <- config$seeds$diagnostics + 2000L
+diagnostic_seed <- analysis_seed("taooh-first-order", "diagnostics", imputation = 1L)
 ```
 
 ```{r}
@@ -176,11 +173,6 @@ if (length(empirical_transition_plot$layers) >= 2L) {
 model_transition_plot <- plot_transitions(
   model,
   times = diagnostic_times,
-  y_levels = 1:5,
-  absorb = 5L,
-  time_var = "week",
-  p_var = "yprev",
-  id_var = "id",
   seed = diagnostic_seed,
   n_draws = 200L,
   show_values = TRUE
@@ -204,11 +196,6 @@ empirical_correlation_plot <- plot_correlation(
 model_correlation_plot <- plot_correlation(
   model,
   times = seq_len(horizon_weeks),
-  y_levels = 1:5,
-  absorb = 5L,
-  id_var = "id",
-  time_var = "week",
-  p_var = "yprev",
   seed = diagnostic_seed,
   n_draws = 50L,
   show_values = TRUE
@@ -228,11 +215,6 @@ empirical_variogram_plot <- plot_variogram(
 model_variogram_plot <- plot_variogram(
   model,
   times = seq_len(horizon_weeks),
-  y_levels = 1:5,
-  absorb = 5L,
-  id_var = "id",
-  time_var = "week",
-  p_var = "yprev",
   seed = diagnostic_seed,
   n_draws = 50L
 ) +

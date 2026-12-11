@@ -21,6 +21,8 @@ library(tidyverse)
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here("analysis", "02-overall-survival", "09-unadjusted", "results")
 model_dir <- file.path(results_dir, "models")
@@ -54,26 +56,6 @@ formulas <- list(
     status_death_unrestricted
   ) ~ tve(tx, df = 3, degree = 3)
 )
-
-# Offsets 100-400 keep these seeds apart from the main-model seeds
-# (survival + multiples of 1000).
-seeds <- config$seeds$survival + c(
-  "ph-182" = 100,
-  "nph-182" = 200,
-  "ph-unrestricted" = 300,
-  "nph-unrestricted" = 400
-)
-
-# Convergence rule of the main OS diagnostics (non-finite values ignored).
-diagnostics_pass <- function(diagnostics) {
-  finite_rhat <- diagnostics$rhat[is.finite(diagnostics$rhat)]
-  finite_bulk <- diagnostics$ess_bulk[is.finite(diagnostics$ess_bulk)]
-  finite_tail <- diagnostics$ess_tail[is.finite(diagnostics$ess_tail)]
-
-  all(finite_rhat <= config$diagnostics$max_rhat) &&
-    all(finite_bulk >= config$diagnostics$min_ess_bulk) &&
-    all(finite_tail >= config$diagnostics$min_ess_tail)
-}
 ```
 
 ```{r}
@@ -85,15 +67,37 @@ for (model in names(formulas)) {
   if (file.exists(model_path)) next
 
   model_formula <- formulas[[model]]
+  time_col <- all.vars(model_formula)[1]
+  event_col <- all.vars(model_formula)[2]
+
+  stopifnot(
+    "Day-0 deaths must not be silently dropped." = all(
+      cohort[[event_col]][cohort[[time_col]] == 0] == 0L
+    )
+  )
+
   fitting_data <- cohort |>
-    filter_out(.data[[all.vars(model_formula)[1]]] == 0)
+    filter(.data[[time_col]] > 0)
+
+  stopifnot(
+    !anyNA(fitting_data[c(time_col, event_col, "tx")]),
+    nrow(fitting_data) > 0L
+  )
+
   ph_model <- str_starts(model, "ph")
-  iterations <- if (ph_model) 2000L else 1000L
+  iterations <- as.integer(config$mcmc$iterations)
+  warmup <- as.integer(config$mcmc$warmup)
+  adapt_delta <- config$mcmc$adapt_delta
 
   # A fit that fails the convergence rule is refitted once with twice the
-  # iterations and a new seed.
+  # iterations, higher adapt_delta, and a new seed.
   for (attempt in 1:2) {
-    seed <- seeds[[model]] + (attempt - 1L) * 500000L
+    seed <- analysis_seed(
+      paste0("02-overall-survival/09-unadjusted/", model),
+      "fit",
+      imputation = 0L,
+      retry = attempt - 1L
+    )
 
     # PH: priors of the main model; time-varying: rstanarm defaults, as in
     # the adjusted time-varying models.
@@ -106,28 +110,32 @@ for (model in names(formulas)) {
         prior = normal(location = 0, scale = 0.55),
         prior_intercept = normal(0, 20),
         prior_aux = dirichlet(1),
-        chains = 4L,
-        cores = 4L,
+        chains = as.integer(config$mcmc$chains),
+        cores = as.integer(config$mcmc$cores),
         iter = iterations,
-        warmup = iterations %/% 2L,
+        warmup = warmup,
+        adapt_delta = adapt_delta,
         seed = seed
       )
     } else {
       stan_surv(
         formula = model_formula,
         data = fitting_data,
-        chains = 4L,
+        chains = as.integer(config$mcmc$chains),
         iter = iterations,
-        warmup = iterations %/% 2L,
-        cores = 4L,
+        warmup = warmup,
+        cores = as.integer(config$mcmc$cores),
+        adapt_delta = adapt_delta,
         basehaz = "ms",
         basehaz_ops = list(df = 5),
         seed = seed
       )
     }
 
-    if (diagnostics_pass(summarise_draws(as_draws_df(fit)))) break
-    iterations <- 2L * iterations
+    if (stan_fit_diagnostics(fit, thresholds = config$diagnostics)$passed) break
+    iterations <- as.integer(config$mcmc$retry_iterations)
+    warmup <- as.integer(config$mcmc$retry_warmup)
+    adapt_delta <- config$mcmc$retry_adapt_delta
   }
 
   saveRDS(fit, model_path, compress = "xz")
@@ -152,13 +160,28 @@ diagnostics <- fits |>
   }) |>
   list_rbind()
 
-write_parquet(diagnostics, file.path(results_dir, "diagnostics.parquet"))
+sampler_diagnostics <- fits |>
+  imap(\(fit, model) {
+    stan_fit_diagnostics(fit, thresholds = config$diagnostics) |>
+      as_tibble() |>
+      mutate(
+        model = model,
+        draws = nrow(as.matrix(fit)),
+        .before = 1
+      )
+  }) |>
+  list_rbind()
 
-passed <- diagnostics |>
-  split(~model) |>
-  map_lgl(diagnostics_pass)
-if (!all(passed)) {
-  stop("OS posterior diagnostics failed: ", str_flatten_comma(names(passed)[!passed]))
+write_parquet(diagnostics, file.path(results_dir, "diagnostics.parquet"))
+write_parquet(
+  sampler_diagnostics,
+  file.path(results_dir, "sampler-diagnostics.parquet"),
+  compression = "zstd"
+)
+
+if (!all(sampler_diagnostics$passed)) {
+  failed <- sampler_diagnostics$model[!sampler_diagnostics$passed]
+  stop("OS posterior diagnostics failed: ", str_flatten_comma(failed))
 }
 
 iwalk(fits, \(fit, model) {
@@ -170,13 +193,5 @@ iwalk(fits, \(fit, model) {
   )
 })
 
-diagnostics |>
-  summarise(
-    maximum_rhat = max(rhat, na.rm = TRUE),
-    minimum_ess_bulk = min(ess_bulk, na.rm = TRUE),
-    minimum_ess_tail = min(ess_tail, na.rm = TRUE),
-    .by = model
-  ) |>
-  mutate(draws = map_int(fits[model], \(fit) nrow(as.matrix(fit)))) |>
-  kable(digits = 3)
+kable(sampler_diagnostics, digits = 3)
 ```

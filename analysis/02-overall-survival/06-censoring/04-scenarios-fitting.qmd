@@ -10,12 +10,15 @@ format: html
 
 library(rstanarm)
 library(survival)
+library(posterior)
 library(here)
 library(arrow)
 library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 scenario_dir <- here(
   "analysis", "02-overall-survival", "06-censoring", "results", "scenarios"
@@ -39,26 +42,73 @@ for (index in seq_along(scenario_names)) {
   model_path <- file.path(model_dir, paste0(scenario_name, "-model.rds"))
 
   if (!file.exists(model_path)) {
-    # Day-zero censoring contributes no follow-up, so it is dropped.
-    fitting_data <- scenarios |>
-      filter(scenario == scenario_name, fitting_time_days > 0)
+    scenario_data <- scenarios |>
+      filter(scenario == scenario_name)
 
-    model <- stan_surv(
-      formula = Surv(fitting_time_days, event_death) ~ tx,
-      data = fitting_data,
-      basehaz = "ms",
-      basehaz_ops = list(df = 5),
-      prior = normal(0, 0.55),
-      prior_intercept = normal(0, 20),
-      prior_aux = dirichlet(1),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
-      seed = config$seeds$supporting + (index - 1) * 1000 + 1300
+    stopifnot(
+      "Day-0 deaths must not be silently dropped." = all(
+        scenario_data$event_death[scenario_data$fitting_time_days == 0] == 0L
+      )
     )
+
+    # Day-zero censoring contributes no follow-up, so it is dropped.
+    fitting_data <- scenario_data |>
+      filter(fitting_time_days > 0)
+
+    stopifnot(!anyNA(fitting_data), nrow(fitting_data) > 0L)
+
+    iterations <- as.integer(config$mcmc$iterations)
+    warmup <- as.integer(config$mcmc$warmup)
+    adapt_delta <- config$mcmc$adapt_delta
+
+    for (attempt in 1:2) {
+      model <- stan_surv(
+        formula = Surv(fitting_time_days, event_death) ~ tx,
+        data = fitting_data,
+        basehaz = "ms",
+        basehaz_ops = list(df = 5),
+        prior = normal(0, 0.55),
+        prior_intercept = normal(0, 20),
+        prior_aux = dirichlet(1),
+        chains = as.integer(config$mcmc$chains),
+        cores = as.integer(config$mcmc$cores),
+        iter = iterations,
+        warmup = warmup,
+        adapt_delta = adapt_delta,
+        seed = analysis_seed(
+          paste0("02-overall-survival/06-censoring/scenarios/", scenario_name),
+          "fit",
+          imputation = 0L,
+          retry = attempt - 1L
+        )
+      )
+
+      if (stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed) break
+      iterations <- as.integer(config$mcmc$retry_iterations)
+      warmup <- as.integer(config$mcmc$retry_warmup)
+      adapt_delta <- config$mcmc$retry_adapt_delta
+    }
 
     saveRDS(model, model_path, compress = "xz")
   }
 }
+
+diagnostics <- map(scenario_names, \(scenario_name) {
+  model <- readRDS(file.path(model_dir, paste0(scenario_name, "-model.rds")))
+  stan_fit_diagnostics(model, thresholds = config$diagnostics) |>
+    as_tibble() |>
+    mutate(scenario = scenario_name, .before = 1)
+}) |>
+  list_rbind()
+
+write_parquet(
+  diagnostics,
+  file.path(scenario_dir, "diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(
+  "Censoring-scenario OS fits failed convergence diagnostics." =
+    all(diagnostics$passed)
+)
 ```

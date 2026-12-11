@@ -18,6 +18,7 @@ library(rmsb)
 library(scales)
 library(knitr)
 library(tidyverse)
+source(here("R", "diagnostics.R"))
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
@@ -123,15 +124,18 @@ write_parquet(
 #| include: false
 
 # Called once per model (adjusted and unadjusted).
-model_state_summary <- function(model_name, m, seed_family, n_draws) {
+model_state_summary <- function(model_name, m, n_draws) {
   model_draws <- seq_len(m) |>
     map(\(index) {
       model <- readRDS(file.path(
         landmark_dir, model_name, "models", sprintf("model-%02d.rds", index)
       ))
 
-      set.seed(seed_family + (index - 1) * 1000 + 700)
-      selected <- sample.int(nrow(model$draws), n_draws, replace = FALSE)
+      selected <- stratified_draw_indices(
+        nrow(model$draws),
+        as.integer(model$chains),
+        n_draws
+      )
       model$draws <- model$draws[selected, , drop = FALSE]
 
       map(0:1, \(treatment) {
@@ -172,7 +176,6 @@ model_state_summary <- function(model_name, m, seed_family, n_draws) {
 adjusted_summary <- model_state_summary(
   "adjusted",
   m = m_main,
-  seed_family = config$seeds$qol,
   n_draws = config$posterior_draws$main
 ) |>
   mutate(source = "Median proportional-odds prediction")
@@ -180,7 +183,6 @@ adjusted_summary <- model_state_summary(
 unadjusted_summary <- model_state_summary(
   "unadjusted",
   m = m_supporting,
-  seed_family = config$seeds$supporting,
   n_draws = config$posterior_draws$supporting
 ) |>
   mutate(source = "Median unadjusted proportional-odds prediction")

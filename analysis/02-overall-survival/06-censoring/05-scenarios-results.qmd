@@ -13,6 +13,7 @@ format: html
 
 library(rstanarm)
 library(survival)
+library(posterior)
 library(ggsurvfit)
 library(ggdist)
 library(knitr)
@@ -24,6 +25,8 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 scenario_dir <- here(
   "analysis", "02-overall-survival", "06-censoring", "results", "scenarios"
@@ -33,7 +36,7 @@ figure_dir <- file.path(scenario_dir, "figures")
 dir.create(draw_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
-n_draws <- 1000L
+n_draws <- as.integer(config$posterior_draws$single)
 scenario_names <- c("best-case", "worst-case")
 scenario_labels <- c("Best case", "Worst case")
 
@@ -57,8 +60,9 @@ models <- map(scenario_names, \(scenario_name) {
 #| include: false
 
 curves <- map(seq_along(scenario_names), \(index) {
+  scenario_name <- scenario_names[[index]]
   scenario_data <- scenarios |>
-    filter(scenario == scenario_names[[index]])
+    filter(scenario == scenario_name)
 
   posterior_standardized_survival_draws(
     models[[index]],
@@ -67,41 +71,66 @@ curves <- map(seq_along(scenario_names), \(index) {
     horizon = max(scenario_data$survival_time_days),
     n_points = 200L,
     n_draws = n_draws,
-    seed = config$seeds$supporting + (index - 1) * 1000 + 1500
+    seed = analysis_seed(
+      paste0("02-overall-survival/06-censoring/scenarios/", scenario_name),
+      "curves",
+      imputation = 0L
+    )
   ) |>
-    mutate(scenario = scenario_names[[index]])
+    mutate(scenario = scenario_name)
 }) |>
   list_rbind()
 
 hr_draws <- map2(models, scenario_names, \(model, scenario_name) {
   coefficient_draws <- as.matrix(model, pars = "tx")
+  selected_draws <- stratified_draw_indices(
+    nrow(coefficient_draws),
+    model$stanfit@sim$chains,
+    n_draws
+  )
 
   tibble(
     scenario = scenario_name,
-    draw = seq_len(nrow(coefficient_draws)),
-    log_hazard_ratio = coefficient_draws[, 1L],
+    draw = seq_len(n_draws),
+    log_hazard_ratio = coefficient_draws[selected_draws, 1L],
     hazard_ratio = exp(log_hazard_ratio)
   )
 }) |>
   list_rbind()
 
-# R-hat and n_eff come from rstanarm's stored stan_summary.
 sampling_summary <- map2(models, scenario_names, \(model, scenario_name) {
-  sampler <- rstan::get_sampler_params(model$stanfit, inc_warmup = FALSE)
+  fit_diag <- stan_fit_diagnostics(model, thresholds = config$diagnostics)
 
   tibble(
     scenario = scenario_name,
     participants_fitted = nrow(model$data),
     chains = model$stanfit@sim$chains,
-    iterations = model$stanfit@sim$iter,
+    iterations = fit_diag$iterations,
     warmup = model$stanfit@sim$warmup,
     posterior_draws = nrow(as.matrix(model, pars = "tx")),
-    max_rhat = max(model$stan_summary[, "Rhat"], na.rm = TRUE),
-    min_ess = min(model$stan_summary[, "n_eff"], na.rm = TRUE),
-    divergences = sum(map_dbl(sampler, \(x) sum(x[, "divergent__"])))
+    max_rhat = fit_diag$max_rhat,
+    min_ess = pmin(fit_diag$min_ess_bulk, fit_diag$min_ess_tail),
+    min_ess_bulk = fit_diag$min_ess_bulk,
+    min_ess_tail = fit_diag$min_ess_tail,
+    divergences = fit_diag$divergences,
+    treedepth_hits = fit_diag$treedepth_hits,
+    min_bfmi = fit_diag$min_bfmi,
+    passed = fit_diag$passed
   )
 }) |>
   list_rbind()
+
+stopifnot(
+  "Censoring-scenario OS fits failed convergence diagnostics." =
+    all(sampling_summary$passed)
+)
+
+mc_diagnostics <- hr_draws |>
+  summarise(
+    estimand_mc_diagnostics(hazard_ratio),
+    .by = scenario
+  ) |>
+  mutate(estimand = "hazard_ratio", .after = scenario)
 
 curve_summary <- curves |>
   summarise(
@@ -147,6 +176,11 @@ write_parquet(
 write_parquet(
   sampling_summary,
   file.path(scenario_dir, "scenario-sampling-summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(scenario_dir, "estimand-mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```

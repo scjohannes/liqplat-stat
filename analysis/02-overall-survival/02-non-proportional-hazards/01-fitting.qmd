@@ -13,11 +13,15 @@ format: html
 library(rstanarm)
 library(survival)
 library(mice)
+library(posterior)
+library(arrow)
 library(here)
 library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 imputation_dir <- here(
   "analysis", "02-overall-survival", "01-main", "results", "imputations"
@@ -27,38 +31,85 @@ results_dir <- here(
 )
 model_dir <- file.path(results_dir, "models")
 dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
+
+indices <- seq_len(config$imputation$m_supporting)
 ```
 
 ```{r}
 #| label: fit-supporting-os-nph
 #| include: false
 
-for (index in seq_len(config$imputation$m_supporting)) {
+for (index in indices) {
   model_path <- file.path(model_dir, sprintf("model-%02d.rds", index))
   if (file.exists(model_path)) next
 
-  fitting_data <- readRDS(
+  completed_data <- readRDS(
     file.path(imputation_dir, sprintf("imputation-%02d.rds", index))
   ) |>
     complete(1) |>
-    mutate(mgps = factor(mgps, levels = 0:2)) |>
-    # Zero follow-up is dropped from fitting only; standardization keeps it.
-    filter_out(survival_time_days == 0)
+    mutate(mgps = factor(mgps, levels = 0:2))
 
-  model <- stan_surv(
-    formula = Surv(survival_time_days, event_death) ~
-      tve(tx, df = 3, degree = 3) +
-      ecog_binary + stage_binary + lung + mgps,
-    data = fitting_data,
-    chains = 4L,
-    iter = 1000L,
-    warmup = 500L,
-    cores = 4L,
-    basehaz = "ms",
-    basehaz_ops = list(df = 5),
-    seed = config$seeds$supporting + (index - 1) * 1000
+  stopifnot(
+    "Day-0 deaths must not be silently dropped." = all(
+      completed_data$event_death[completed_data$survival_time_days == 0] == 0L
+    )
   )
+
+  # Zero follow-up is dropped from fitting only; standardization keeps it.
+  fitting_data <- completed_data |>
+    filter(survival_time_days > 0)
+
+  stopifnot(!anyNA(fitting_data), nrow(fitting_data) > 0L)
+
+  iterations <- as.integer(config$mcmc$iterations)
+  warmup <- as.integer(config$mcmc$warmup)
+  adapt_delta <- config$mcmc$adapt_delta
+
+  for (attempt in 1:2) {
+    model <- stan_surv(
+      formula = Surv(survival_time_days, event_death) ~
+        tve(tx, df = 3, degree = 3) +
+        ecog_binary + stage_binary + lung + mgps,
+      data = fitting_data,
+      chains = as.integer(config$mcmc$chains),
+      iter = iterations,
+      warmup = warmup,
+      cores = as.integer(config$mcmc$cores),
+      adapt_delta = adapt_delta,
+      basehaz = "ms",
+      basehaz_ops = list(df = 5),
+      seed = analysis_seed(
+        "02-overall-survival/02-non-proportional-hazards",
+        "fit",
+        imputation = index,
+        retry = attempt - 1L
+      )
+    )
+
+    if (stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed) break
+    iterations <- as.integer(config$mcmc$retry_iterations)
+    warmup <- as.integer(config$mcmc$retry_warmup)
+    adapt_delta <- config$mcmc$retry_adapt_delta
+  }
 
   saveRDS(model, model_path, compress = "xz")
 }
+
+diagnostics <- map(indices, \(index) {
+  model <- readRDS(file.path(model_dir, sprintf("model-%02d.rds", index)))
+  stan_fit_diagnostics(model, thresholds = config$diagnostics) |>
+    as_tibble() |>
+    mutate(imputation = index, .before = 1)
+}) |>
+  list_rbind()
+
+write_parquet(
+  diagnostics,
+  file.path(results_dir, "diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(
+  "Non-PH 182-day OS fits failed convergence diagnostics." = all(diagnostics$passed)
+)
 ```

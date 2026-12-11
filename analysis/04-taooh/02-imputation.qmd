@@ -17,6 +17,7 @@ library(mice)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 indices <- seq_len(config$imputation$m_main)
@@ -141,8 +142,7 @@ for (index in indices) {
     m = 1,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    # The +300 offset keeps seeds distinct from the OS imputations.
-    seed = config$seeds$imputation + (index - 1L) * 1000L + 300L,
+    seed = analysis_seed("taooh", "mice", imputation = index),
     printFlag = FALSE
   )
 

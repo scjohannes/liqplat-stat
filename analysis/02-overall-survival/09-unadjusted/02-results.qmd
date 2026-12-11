@@ -12,6 +12,7 @@ format: html
 
 library(rstanarm)
 library(survival)
+library(posterior)
 library(ggsurvfit)
 library(ggdist)
 library(knitr)
@@ -24,13 +25,15 @@ source(here("R", "plot-style.R"))
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
 source(here("R", "posterior.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here("analysis", "02-overall-survival", "09-unadjusted", "results")
 figure_dir <- file.path(results_dir, "figures")
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
 horizon_days <- config$analysis$horizon_days
-n_draws <- config$posterior_draws$supporting
+n_draws <- as.integer(config$posterior_draws$single)
 
 cohort <- read_parquet(
   here("analysis", "00-data", "results", "analysis-cohort.parquet")
@@ -38,17 +41,22 @@ cohort <- read_parquet(
   mutate(tx_plot = group_factor(tx))
 max_follow_up <- max(cohort$survival_time_days_unrestricted)
 
-# Prediction seeds: the fit seeds + 50.
 models <- tribble(
-  ~model, ~label, ~follow_up, ~seed_offset,
-  "ph-182", "Proportional hazards, 182 days", "182", 150,
-  "nph-182", "Time-varying hazard ratio, 182 days", "182", 250,
-  "ph-unrestricted", "Proportional hazards, unrestricted follow-up", "unrestricted", 350,
-  "nph-unrestricted", "Time-varying hazard ratio, unrestricted follow-up", "unrestricted", 450
+  ~model, ~label, ~follow_up,
+  "ph-182", "Proportional hazards, 182 days", "182",
+  "nph-182", "Time-varying hazard ratio, 182 days", "182",
+  "ph-unrestricted", "Proportional hazards, unrestricted follow-up", "unrestricted",
+  "nph-unrestricted", "Time-varying hazard ratio, unrestricted follow-up", "unrestricted"
 ) |>
   mutate(
     curve_horizon = if_else(follow_up == "182", horizon_days, max_follow_up),
-    seed = config$seeds$survival + seed_offset,
+    seed = map_int(model, \(m) {
+      analysis_seed(
+        paste0("02-overall-survival/09-unadjusted/", m),
+        "curves",
+        imputation = 0L
+      )
+    }),
     fit = map(model, \(model) {
       readRDS(file.path(results_dir, "models", sprintf("model-%s.rds", model)))
     })
@@ -236,14 +244,16 @@ kable(survival_difference_summary, digits = 3)
 #| label: hazard-ratios
 #| include: false
 
-# Draws subsampled with the prediction seed + 25.
 hazard_ratio_draws <- models |>
   filter(str_starts(model, "ph")) |>
-  select(model, fit, seed) |>
-  pmap(\(model, fit, seed) {
+  select(model, fit) |>
+  pmap(\(model, fit) {
     coefficient_draws <- as.matrix(fit, pars = "tx")
-    set.seed(seed + 25)
-    selected_draws <- sample(seq_len(nrow(coefficient_draws)), n_draws)
+    selected_draws <- stratified_draw_indices(
+      nrow(coefficient_draws),
+      fit$stanfit@sim$chains,
+      n_draws
+    )
 
     tibble(
       model = model,
@@ -253,6 +263,24 @@ hazard_ratio_draws <- models |>
     )
   }) |>
   list_rbind()
+
+mc_diagnostics <- bind_rows(
+  rmst_draws |>
+    summarise(estimand_mc_diagnostics(rmst_diff), .by = model) |>
+    mutate(estimand = "rmst_diff", horizon_days = horizon_days, .after = model),
+  survival_draws |>
+    summarise(estimand_mc_diagnostics(risk_difference), .by = c(model, horizon_days)) |>
+    mutate(estimand = "survival_risk_difference", .after = model),
+  hazard_ratio_draws |>
+    summarise(estimand_mc_diagnostics(hazard_ratio), .by = model) |>
+    mutate(estimand = "hazard_ratio", horizon_days = NA_integer_, .after = model)
+)
+
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
+  compression = "zstd"
+)
 
 hazard_ratio_summary <- hazard_ratio_draws |>
   summarise(

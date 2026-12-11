@@ -20,27 +20,41 @@ imputation:
   donors: 5
 
 posterior_draws:
-  # Posterior draws per imputation used to compute estimands. Estimands are
-  # recomputed from the saved fits on every render, so changing these only
-  # changes the post-estimation, not the fits.
-  # Main analyses with m_main imputations (OS RMST, QoL landmark, TAOOH; SAP).
-  main: 200
-  # All other analyses.
-  supporting: 1000
-  # Time benefit of the longitudinal QoL models: participant-level SOPs are slow
-  # and need about 5 GB per process.
-  time_benefit: 200
+  # Every analysis targets 8,000 total posterior draws for its estimand.
+  # Estimands are recomputed from the saved fits on every render, so changing
+  # these only changes the post-estimation, not the fits.
+  target_total: 8000
+  # Main analyses with m_main = 50 imputations (50 * 160 = 8,000; 40/chain).
+  main: 160
+  # Supporting analyses with m_supporting = 5 imputations (5 * 1,600 = 8,000; 400/chain).
+  supporting: 1600
+  # Unadjusted, single-dataset, and Bayesian bootstrap analyses (8,000 total).
+  single: 8000
+  # Time benefit of the longitudinal QoL models (5 * 1,600 = 8,000).
+  time_benefit: 1600
+
+mcmc:
+  # Unified MCMC settings across rstanarm, brms, and rmsb/mostr (4 cores max;
+  # 4 * 2,000 = 8,000 post-warmup draws per fit).
+  chains: 4
+  cores: 4
+  iterations: 4000
+  warmup: 2000
+  adapt_delta: 0.95
+  retry_iterations: 8000
+  retry_warmup: 4000
+  retry_adapt_delta: 0.99
 
 markov:
+  # Kept synchronized with `mcmc:` for report compatibility.
   chains: 4
-  iterations: 1000
-  warmup: 500
+  iterations: 4000
+  warmup: 2000
   # A Markov model that fails the diagnostic thresholds is refitted once with
   # this many iterations.
-  retry_iterations: 2000
-  # A longitudinal QoL model that still fails is refitted once more with this
-  # many iterations.
-  final_retry_iterations: 4000
+  retry_iterations: 8000
+  # Retained for report compatibility (matches retry_iterations).
+  final_retry_iterations: 8000
 
 seeds:
   # Seed families. Per-imputation seeds are family + (imputation - 1) * 1000,
@@ -54,6 +68,7 @@ seeds:
 
 diagnostics:
   max_rhat: 1.01
+  max_nuisance_rhat: 1.05
   min_ess_bulk: 400
   min_ess_tail: 400
   max_divergent_transitions: 0

@@ -49,6 +49,16 @@ denominator <- length(valid_patient_ids)
 ```{r}
 #| label: alteration-types
 
+normalize_oncokb_level <- function(x) {
+  cleaned <- toupper(trimws(as.character(x)))
+  cleaned[cleaned %in% c("", "UNKNOWN", "NOT_ASSESSED", "NOT ASSESSED", "NONE", "NA")] <-
+    NA_character_
+  cleaned <- sub("^LEVEL[ _-]*", "", cleaned)
+  cleaned[cleaned %in% c("", "UNKNOWN", "NOT_ASSESSED", "NOT ASSESSED", "NONE", "NA")] <-
+    NA_character_
+  cleaned
+}
+
 alteration_records <- alterations |>
   mutate(
     chip_classification = classify_chip_status(
@@ -66,7 +76,9 @@ alteration_records <- alterations |>
       alteration_type %in% c("structural_variant", "structural variant") ~
         "fusion",
       .default = alteration_type
-    )
+    ),
+    sensitivity = normalize_oncokb_level(sensitivity),
+    resistance = normalize_oncokb_level(resistance)
   )
 
 if (nrow(alteration_records) > 0L &&
@@ -80,6 +92,10 @@ if (nrow(alteration_records) > 0L &&
 ```{r}
 #| label: scenario-records
 
+# Keep exact assumption labels for report compatibility:
+# - assumptions[[1]] (upper bound): includes ctDNA-only unknown and unresolved mutations
+# - assumptions[[2]] (lower bound): excludes both ctDNA-only unknown and unresolved mutations
+# Possible germline mutations are treated as non-CHIP in both bounds and reported transparently by stratum.
 assumptions <- c(
   "Assume ctDNA-only unknowns are not CHIP",
   "Assume ctDNA-only unknowns are CHIP"
@@ -94,10 +110,11 @@ scenario_records <- cross_join(
       alteration_type == "mutation",
       chip_classification %in% c(
         "definite_non_chip",
-        "tissue_positive_buffy_missing"
+        "tissue_positive_buffy_missing",
+        "possible_germline"
       ) |
         (assumption == assumptions[[1]] &
-           chip_classification == "ctdna_only_unknown"),
+           chip_classification %in% c("ctdna_only_unknown", "unresolved")),
       alteration_type %in% c("cnv", "fusion")
     )
   ) |>
@@ -106,6 +123,58 @@ scenario_records <- cross_join(
     non_chip,
     alteration_type %in% c("mutation", "cnv", "fusion")
   )
+
+stratum_levels <- c(
+  "Confirmed non-CHIP",
+  "Possible germline",
+  "ctDNA-only unknown",
+  "Unresolved (no tissue/buffy)",
+  "CNV/fusion"
+)
+
+actionability_by_stratum <- alteration_records |>
+  filter(
+    as.logical(valid_ctdna_result) %in% TRUE,
+    alteration_type %in% c("mutation", "cnv", "fusion"),
+    !(alteration_type == "mutation" & chip_classification == "definite_chip")
+  ) |>
+  mutate(
+    chip_stratum = case_when(
+      alteration_type %in% c("cnv", "fusion") ~ "CNV/fusion",
+      chip_classification %in% c(
+        "definite_non_chip", "tissue_positive_buffy_missing"
+      ) ~ "Confirmed non-CHIP",
+      chip_classification == "possible_germline" ~ "Possible germline",
+      chip_classification == "ctdna_only_unknown" ~ "ctDNA-only unknown",
+      chip_classification == "unresolved" ~ "Unresolved (no tissue/buffy)"
+    ),
+    chip_stratum = factor(chip_stratum, levels = stratum_levels),
+    has_sensitivity = !is.na(sensitivity),
+    has_resistance = !is.na(resistance),
+    has_actionable = has_sensitivity | has_resistance
+  ) |>
+  group_by(chip_stratum, .drop = FALSE) |>
+  summarise(
+    alteration_records = n(),
+    sensitivity_records = sum(has_sensitivity),
+    resistance_records = sum(has_resistance),
+    actionable_records = sum(has_actionable),
+    patients_with_sensitivity = n_distinct(id[has_sensitivity]),
+    patients_with_resistance = n_distinct(id[has_resistance]),
+    patients_with_actionable = n_distinct(id[has_actionable]),
+    .groups = "drop"
+  ) |>
+  mutate(
+    chip_stratum = as.character(chip_stratum),
+    denominator_valid_ctdna_patients = denominator,
+    patient_proportion = patients_with_actionable / denominator
+  )
+
+write_parquet(
+  actionability_by_stratum,
+  file.path(results_dir, "actionability-by-chip-stratum.parquet"),
+  compression = "zstd"
+)
 ```
 
 ## Long actionability table
@@ -237,7 +306,7 @@ observed_levels <- long_evidence |>
     .groups = "drop"
   ) |>
   mutate(
-    level_code = sub("^LEVEL_", "", actionability_level)
+    level_code = actionability_level
   )
 
 zero_levels <- cross_join(
@@ -249,7 +318,7 @@ zero_levels <- cross_join(
     by = c("assumption", "actionability_type", "level_code")
   ) |>
   mutate(
-    actionability_level = paste0("LEVEL_", level_code),
+    actionability_level = level_code,
     onkb_versions = NA_character_,
     onkb_update_range = NA_character_,
     mutation_count = 0L,
@@ -377,6 +446,13 @@ write_parquet(
 #| tbl-cap: "Patient-level actionability summary"
 
 kable(actionability_summary)
+```
+
+```{r}
+#| label: actionability-by-stratum
+#| tbl-cap: "Actionable non-CHIP alterations and patients by CHIP-evidence stratum (including possible germline hits)"
+
+kable(actionability_by_stratum, digits = 3)
 ```
 
 ```{r}

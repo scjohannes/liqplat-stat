@@ -241,10 +241,14 @@ state_bar_plot
 ```{r}
 #| label: treated-among-alive
 
-# rows after death are missing --> therefore among alive
-# but I'm not sure sure what this plots actually shows, difficult selecton mechanism might be going on
+# Exclude the week of death so the alive denominator matches state_data and
+# 05-aalen-johansen.qmd (where the death week counts as Dead).
 treated_among_alive <- therapy_weekly |>
-  filter(week <= 104L) |>
+  mutate(
+    death_week = status_death_unrestricted == 1L &
+      week == ceiling(survival_time_days_unrestricted / 7)
+  ) |>
+  filter(week <= 104L, !death_week) |>
   summarise(
     patients = n(),
     treated = sum(treated),

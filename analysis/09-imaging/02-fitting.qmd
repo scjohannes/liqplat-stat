@@ -15,6 +15,9 @@ library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+source(here("R", "count-models.R"))
 
 results_dir <- here("analysis", "09-imaging", "results")
 adjusted_model_path <- file.path(results_dir, "model-adjusted.rds")
@@ -38,79 +41,33 @@ coefficient_prior <- prior(normal(0, 2.5), class = "b")
 unadjusted_prior <- c(coefficient_prior, prior(gamma(0.01, 0.01), class = "shape"))
 ```
 
-## Convergence rule
-
-```{r}
-#| label: convergence-rule
-
-thresholds <- config$diagnostics
-
-fit_diagnostics <- function(fit) {
-  draw_summary <- summarise_draws(fit, "rhat", "ess_bulk", "ess_tail")
-  nuts <- nuts_params(fit)
-  max_treedepth <- control_params(fit)$max_treedepth
-
-  tibble(
-    iterations = fit$fit@sim$iter,
-    max_rhat = max(draw_summary$rhat),
-    min_ess_bulk = min(draw_summary$ess_bulk),
-    min_ess_tail = min(draw_summary$ess_tail),
-    divergences = sum(nuts$Value[nuts$Parameter == "divergent__"]),
-    treedepth_hits = sum(
-      nuts$Value[nuts$Parameter == "treedepth__"] >= max_treedepth
-    ),
-    min_bfmi = min(rstan::get_bfmi(fit$fit))
-  )
-}
-
-passes_thresholds <- function(diagnostics) {
-  with(diagnostics, coalesce(
-    max_rhat <= thresholds$max_rhat &
-      min_ess_bulk >= thresholds$min_ess_bulk &
-      min_ess_tail >= thresholds$min_ess_tail &
-      divergences <= thresholds$max_divergent_transitions &
-      treedepth_hits <= thresholds$max_treedepth_exceeded &
-      min_bfmi >= thresholds$min_bfmi,
-    FALSE
-  ))
-}
-
-refit_unconverged <- function(fits, seed) {
-  imap(fits, \(fit, index) {
-    if (passes_thresholds(fit_diagnostics(fit))) {
-      return(fit)
-    }
-    update(fit, iter = 4000L, seed = seed + 500000L + index, refresh = 0L)
-  })
-}
-```
-
 ## Adjusted model
 
 ```{r}
 #| label: fit-adjusted
 
 if (!file.exists(adjusted_model_path)) {
-  # brm_multiple() seeds only compilation; seed R's RNG for the Stan seeds.
-  set.seed(config$seeds$supporting + 2601L)
-
-  adjusted_fits <- brm_multiple(
+  adjusted_fits <- fit_brms_imputations(
     bf(n_imaging_total ~ tx + age + ecog_group + offset(log(exposure_days))),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = negbinomial(),
     prior = coefficient_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2601L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "09-imaging",
+    step = "fit-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  adjusted_fits <- refit_unconverged(
+  adjusted_fits <- refit_unconverged_brms(
     adjusted_fits,
-    seed = config$seeds$supporting + 2601L
+    seed = \(index) analysis_seed(
+      "09-imaging",
+      "fit-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(adjusted_fits, adjusted_model_path, compress = "xz")
@@ -130,17 +87,27 @@ if (!file.exists(unadjusted_model_path)) {
     data = imaging_data,
     family = negbinomial(),
     prior = unadjusted_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2602L,
+    seed = analysis_seed("09-imaging", "fit-unadjusted", imputation = 0L),
     refresh = 0L
   ))
 
-  unadjusted_fits <- refit_unconverged(
+  unadjusted_fits <- refit_unconverged_brms(
     unadjusted_fits,
-    seed = config$seeds$supporting + 2602L
+    seed = \(index) analysis_seed(
+      "09-imaging",
+      "fit-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(unadjusted_fits, unadjusted_model_path, compress = "xz")
@@ -159,28 +126,30 @@ unadjusted_fits <- readRDS(unadjusted_model_path)
 zi_prior <- c(coefficient_prior, prior(normal(0, 2.5), class = "b", dpar = "zi"))
 
 if (!file.exists(zi_adjusted_model_path)) {
-  set.seed(config$seeds$supporting + 2603L)
-
-  zi_adjusted_fits <- brm_multiple(
+  zi_adjusted_fits <- fit_brms_imputations(
     bf(
       n_imaging_total ~ tx + age + ecog_group + offset(log(exposure_days)),
       zi ~ tx + age + ecog_group
     ),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2603L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "09-imaging",
+    step = "fit-zi-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  zi_adjusted_fits <- refit_unconverged(
+  zi_adjusted_fits <- refit_unconverged_brms(
     zi_adjusted_fits,
-    seed = config$seeds$supporting + 2603L
+    seed = \(index) analysis_seed(
+      "09-imaging",
+      "fit-zi-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_adjusted_fits, zi_adjusted_model_path, compress = "xz")
@@ -192,17 +161,27 @@ if (!file.exists(zi_unadjusted_model_path)) {
     data = imaging_data,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2604L,
+    seed = analysis_seed("09-imaging", "fit-zi-unadjusted", imputation = 0L),
     refresh = 0L
   ))
 
-  zi_unadjusted_fits <- refit_unconverged(
+  zi_unadjusted_fits <- refit_unconverged_brms(
     zi_unadjusted_fits,
-    seed = config$seeds$supporting + 2604L
+    seed = \(index) analysis_seed(
+      "09-imaging",
+      "fit-zi-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_unadjusted_fits, zi_unadjusted_model_path, compress = "xz")
@@ -217,14 +196,25 @@ zi_unadjusted_fits <- readRDS(zi_unadjusted_model_path)
 ```{r}
 #| label: model-diagnostics
 
-model_diagnostics <- bind_rows(
-  adjusted = list_rbind(map(adjusted_fits, fit_diagnostics), names_to = "imputation"),
-  unadjusted = list_rbind(map(unadjusted_fits, fit_diagnostics), names_to = "imputation"),
-  zi_adjusted = list_rbind(map(zi_adjusted_fits, fit_diagnostics), names_to = "imputation"),
-  zi_unadjusted = list_rbind(map(zi_unadjusted_fits, fit_diagnostics), names_to = "imputation"),
-  .id = "adjustment"
+model_diagnostics <- list(
+  adjusted = adjusted_fits,
+  unadjusted = unadjusted_fits,
+  zi_adjusted = zi_adjusted_fits,
+  zi_unadjusted = zi_unadjusted_fits
 ) |>
-  mutate(passed = passes_thresholds(pick(everything())))
+  map(\(fits) {
+    map(fits, \(fit) as_tibble(stan_fit_diagnostics(fit, thresholds = config$diagnostics))) |>
+      list_rbind(names_to = "imputation")
+  }) |>
+  list_rbind(names_to = "adjustment")
+
+write_parquet(
+  model_diagnostics,
+  file.path(results_dir, "diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(all(model_diagnostics$passed))
 ```
 
 ```{r}

@@ -15,6 +15,7 @@ execute:
 library(here)
 library(arrow)
 library(brms)
+library(posterior)
 library(marginaleffects)
 library(knitr)
 library(yaml)
@@ -22,6 +23,11 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "plot-style.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+
+mcmc <- config$mcmc
+thresholds <- config$diagnostics
 
 results_dir <- here("analysis", "13-other-trial", "results")
 models_dir <- file.path(results_dir, "models")
@@ -48,17 +54,25 @@ if (!file.exists(model_path)) {
     other_trial_recruited ~ tx,
     data = model_data,
     family = bernoulli("logit"),
-    iter = 2000L,
-    chains = 4L,
-    cores = 1L,
+    iter = mcmc$iterations,
+    warmup = mcmc$warmup,
+    chains = mcmc$chains,
+    cores = mcmc$cores,
+    control = list(adapt_delta = mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 7000L,
+    seed = analysis_seed("13-other-trial", "recruitment", imputation = 0L),
     refresh = 0L
   )
   saveRDS(fit, model_path, compress = "xz")
 }
 
 fit <- readRDS(model_path)
+fit_diagnostics <- stan_fit_diagnostics(fit, thresholds = thresholds)
+stopifnot(
+  "Other-trial recruitment model must pass convergence diagnostics." =
+    isTRUE(fit_diagnostics$passed)
+)
+kable(fit_diagnostics, digits = 3)
 fit <- set_modeldata(fit, fit$data)
 
 summary(fit)

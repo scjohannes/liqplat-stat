@@ -47,6 +47,7 @@ diagnostics <- indices |>
   map(\(index) {
     model <- readRDS(file.path(model_dir, sprintf("model-%02d.rds", index)))
     model_diagnostics <- markov_diagnostics(model, config$diagnostics)
+    assert_markov_diagnostics(model_diagnostics)
 
     writeLines(
       capture.output(stanDx(model)),
@@ -60,12 +61,18 @@ diagnostics <- indices |>
       height = 1.4 * ceiling(length(trace_parameters) / 3)
     )
 
+    fixed_vars <- colnames(model$draws)
     as.data.frame(model_diagnostics$summary) |>
       mutate(
         imputation = index,
+        is_fixed = variable %in% fixed_vars,
         divergent_transitions = model_diagnostics$divergent_transitions,
         treedepth_exceeded = model_diagnostics$treedepth_exceeded,
-        min_bfmi = model_diagnostics$min_bfmi
+        min_bfmi = model_diagnostics$min_bfmi,
+        sigmag_max_rhat = model_diagnostics$sigmag_max_rhat,
+        sigmag_min_ess_bulk = model_diagnostics$sigmag_min_ess_bulk,
+        sigmag_min_ess_tail = model_diagnostics$sigmag_min_ess_tail,
+        passed = isTRUE(model_diagnostics$passed)
       )
   }) |>
   list_rbind()
@@ -92,32 +99,19 @@ stopifnot(
 #| label: summarise-diagnostics
 #| include: false
 
-finite_min <- function(value) {
-  if (any(is.finite(value))) min(value[is.finite(value)]) else NA_real_
-}
-
 diagnostic_summary <- diagnostics |>
   summarise(
-    max_rhat = if (any(is.finite(rhat))) {
-      max(rhat[is.finite(rhat)])
-    } else {
-      NA_real_
-    },
-    min_ess_bulk = finite_min(ess_bulk),
-    min_ess_tail = finite_min(ess_tail),
+    max_rhat = max(rhat[is_fixed]),
+    min_ess_bulk = min(ess_bulk[is_fixed]),
+    min_ess_tail = min(ess_tail[is_fixed]),
+    sigmag_max_rhat = first(sigmag_max_rhat),
+    sigmag_min_ess_bulk = first(sigmag_min_ess_bulk),
+    sigmag_min_ess_tail = first(sigmag_min_ess_tail),
     divergent_transitions = first(divergent_transitions),
     treedepth_exceeded = first(treedepth_exceeded),
     min_bfmi = first(min_bfmi),
+    passed = first(passed),
     .by = imputation
-  ) |>
-  mutate(
-    passed =
-      max_rhat <= config$diagnostics$max_rhat &
-        min_ess_bulk >= config$diagnostics$min_ess_bulk &
-        min_ess_tail >= config$diagnostics$min_ess_tail &
-        divergent_transitions <= config$diagnostics$max_divergent_transitions &
-        treedepth_exceeded <= config$diagnostics$max_treedepth_exceeded &
-        (is.na(min_bfmi) | min_bfmi >= config$diagnostics$min_bfmi)
   )
 
 stopifnot(

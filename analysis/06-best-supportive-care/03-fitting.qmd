@@ -17,34 +17,28 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 # Return the fit if it meets every diagnostic threshold, otherwise refit it
-# once with twice the iterations and a new seed.
-refit_if_unconverged <- function(model, seed) {
-  thresholds <- config$diagnostics
-  parameters <- summarise_draws(as_draws_array(model))
-  sampler <- rstan::get_sampler_params(model$stanfit, inc_warmup = FALSE)
-
-  bfmi <- map_dbl(
-    sampler,
-    \(chain) mean(diff(chain[, "energy__"])^2) / var(chain[, "energy__"])
-  )
-  divergences <- sum(map_dbl(sampler, \(chain) sum(chain[, "divergent__"])))
-  treedepth_hits <- sum(map_dbl(sampler, \(chain) sum(chain[, "treedepth__"] >= 10)))
-
-  passed <- max(parameters$rhat, na.rm = TRUE) <= thresholds$max_rhat &&
-    min(parameters$ess_bulk, na.rm = TRUE) >= thresholds$min_ess_bulk &&
-    min(parameters$ess_tail, na.rm = TRUE) >= thresholds$min_ess_tail &&
-    divergences <= thresholds$max_divergent_transitions &&
-    treedepth_hits <= thresholds$max_treedepth_exceeded &&
-    min(bfmi) >= thresholds$min_bfmi
-
-  if (passed) {
+# once with twice the iterations, higher adapt_delta, and a new seed.
+refit_if_unconverged <- function(model, step, imputation = 0L) {
+  if (isTRUE(stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed)) {
     return(model)
   }
 
-  retry_seed <- seed + 500000L
-  update(model, iter = 4000L, warmup = 2000L, seed = retry_seed)
+  update(
+    model,
+    iter = as.integer(config$mcmc$retry_iterations),
+    warmup = as.integer(config$mcmc$retry_warmup),
+    adapt_delta = config$mcmc$retry_adapt_delta,
+    seed = analysis_seed(
+      "06-best-supportive-care",
+      step,
+      imputation = imputation,
+      retry = 1L
+    )
+  )
 }
 
 results_dir <- here("analysis", "06-best-supportive-care", "results")
@@ -67,9 +61,6 @@ stopifnot(fixed_imputation$m == m, nrow(prepared) > 0L)
 ```{r}
 #| label: fit-unadjusted-and-fixed
 #| include: false
-unadjusted_seed_offset <- c(cause_specific = 1600, composite = 1601)
-fixed_seed_offset <- c(cause_specific = 1800, composite = 1900)
-
 for (endpoint_name in names(event_columns)) {
   unadjusted_data <- prepared |>
     transmute(
@@ -84,7 +75,8 @@ for (endpoint_name in names(event_columns)) {
   model_path <- file.path(model_dir, paste0("unadjusted-", endpoint_name, ".rds"))
 
   if (!file.exists(model_path)) {
-    seed <- config$seeds$supporting + unadjusted_seed_offset[[endpoint_name]]
+    step_name <- paste0("fit-unadjusted-", endpoint_name)
+    seed <- analysis_seed("06-best-supportive-care", step_name, imputation = 0L)
 
     model <- stan_surv(
       formula = Surv(time_to_bsc_days, event) ~ tx,
@@ -94,14 +86,15 @@ for (endpoint_name in names(event_columns)) {
       prior = normal(0, 0.55),
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
+      chains = as.integer(config$mcmc$chains),
+      cores = as.integer(config$mcmc$cores),
+      iter = as.integer(config$mcmc$iterations),
+      warmup = as.integer(config$mcmc$warmup),
+      adapt_delta = config$mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, step = step_name, imputation = 0L)
     saveRDS(model, model_path, compress = "xz")
   }
 
@@ -135,8 +128,8 @@ for (endpoint_name in names(event_columns)) {
     )
     if (file.exists(model_path)) next
 
-    seed <- config$seeds$supporting + (index - 1) * 1000 +
-      fixed_seed_offset[[endpoint_name]]
+    step_name <- paste0("fit-fixed-", endpoint_name)
+    seed <- analysis_seed("06-best-supportive-care", step_name, imputation = index)
 
     model <- stan_surv(
       formula = Surv(time_to_bsc_days, event) ~
@@ -147,14 +140,15 @@ for (endpoint_name in names(event_columns)) {
       prior = normal(location = rep(0, 6), scale = c(0.55, rep(2.5, 5))),
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
+      chains = as.integer(config$mcmc$chains),
+      cores = as.integer(config$mcmc$cores),
+      iter = as.integer(config$mcmc$iterations),
+      warmup = as.integer(config$mcmc$warmup),
+      adapt_delta = config$mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, step = step_name, imputation = index)
     saveRDS(model, model_path, compress = "xz")
   }
 }
@@ -165,8 +159,6 @@ for (endpoint_name in names(event_columns)) {
 ```{r}
 #| label: fit-hierarchical
 #| include: false
-hierarchical_seed_offset <- c(cause_specific = 2800L, composite = 2900L)
-
 hierarchical_completed <- readRDS(file.path(imputation_dir, "hierarchical-completed.rds"))
 stopifnot(length(hierarchical_completed) == m)
 
@@ -192,7 +184,8 @@ for (index in seq_len(m)) {
     )
     if (file.exists(model_path)) next
 
-    seed <- index + hierarchical_seed_offset[[endpoint_name]]
+    step_name <- paste0("fit-hierarchical-", endpoint_name)
+    seed <- analysis_seed("06-best-supportive-care", step_name, imputation = index)
 
     model <- stan_surv(
       formula = Surv(time_to_bsc_days, event) ~
@@ -204,15 +197,15 @@ for (index in seq_len(m)) {
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
       prior_covariance = decov(),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
-      adapt_delta = 0.99,
+      chains = as.integer(config$mcmc$chains),
+      cores = as.integer(config$mcmc$cores),
+      iter = as.integer(config$mcmc$iterations),
+      warmup = as.integer(config$mcmc$warmup),
+      adapt_delta = config$mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, step = step_name, imputation = index)
     saveRDS(model, model_path, compress = "xz")
   }
 }

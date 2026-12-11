@@ -17,34 +17,25 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+
+mcmc <- config$mcmc
 
 # Return the fit if it meets every diagnostic threshold, otherwise refit it
-# once with twice the iterations and a new seed.
-refit_if_unconverged <- function(model, seed) {
-  thresholds <- config$diagnostics
-  parameters <- summarise_draws(as_draws_array(model))
-  sampler <- rstan::get_sampler_params(model$stanfit, inc_warmup = FALSE)
-
-  bfmi <- map_dbl(
-    sampler,
-    \(chain) mean(diff(chain[, "energy__"])^2) / var(chain[, "energy__"])
-  )
-  divergences <- sum(map_dbl(sampler, \(chain) sum(chain[, "divergent__"])))
-  treedepth_hits <- sum(map_dbl(sampler, \(chain) sum(chain[, "treedepth__"] >= 10)))
-
-  passed <- max(parameters$rhat, na.rm = TRUE) <= thresholds$max_rhat &&
-    min(parameters$ess_bulk, na.rm = TRUE) >= thresholds$min_ess_bulk &&
-    min(parameters$ess_tail, na.rm = TRUE) >= thresholds$min_ess_tail &&
-    divergences <= thresholds$max_divergent_transitions &&
-    treedepth_hits <= thresholds$max_treedepth_exceeded &&
-    min(bfmi) >= thresholds$min_bfmi
-
-  if (passed) {
+# once with twice the iterations, higher adapt_delta, and a new seed.
+refit_if_unconverged <- function(model, retry_seed) {
+  if (isTRUE(stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed)) {
     return(model)
   }
 
-  retry_seed <- seed + 500000L
-  update(model, iter = 4000L, warmup = 2000L, seed = retry_seed)
+  update(
+    model,
+    iter = as.integer(mcmc$retry_iterations),
+    warmup = as.integer(mcmc$retry_warmup),
+    adapt_delta = mcmc$retry_adapt_delta,
+    seed = retry_seed
+  )
 }
 
 results_dir <- here("analysis", "12-second-line", "results")
@@ -67,9 +58,6 @@ stopifnot(fixed_imputation$m == m, nrow(prepared) > 0L)
 ```{r}
 #| label: fit-unadjusted-and-fixed
 #| include: false
-unadjusted_seed_offset <- c(cause_specific = 4600, composite = 4601)
-fixed_seed_offset <- c(cause_specific = 4800, composite = 4900)
-
 for (endpoint_name in names(event_columns)) {
   unadjusted_data <- prepared |>
     transmute(
@@ -84,7 +72,9 @@ for (endpoint_name in names(event_columns)) {
   model_path <- file.path(model_dir, paste0("unadjusted-", endpoint_name, ".rds"))
 
   if (!file.exists(model_path)) {
-    seed <- config$seeds$supporting + unadjusted_seed_offset[[endpoint_name]]
+    step_name <- paste0("unadjusted_", endpoint_name)
+    seed <- analysis_seed("12-second-line", step_name, imputation = 0L, retry = 0L)
+    retry_seed <- analysis_seed("12-second-line", step_name, imputation = 0L, retry = 1L)
 
     model <- stan_surv(
       formula = Surv(time_to_second_line_days, event) ~ tx,
@@ -94,14 +84,15 @@ for (endpoint_name in names(event_columns)) {
       prior = normal(0, 0.55),
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
+      chains = mcmc$chains,
+      cores = mcmc$cores,
+      iter = mcmc$iterations,
+      warmup = mcmc$warmup,
+      adapt_delta = mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, retry_seed)
     saveRDS(model, model_path, compress = "xz")
   }
 
@@ -135,8 +126,9 @@ for (endpoint_name in names(event_columns)) {
     )
     if (file.exists(model_path)) next
 
-    seed <- config$seeds$supporting + (index - 1) * 1000 +
-      fixed_seed_offset[[endpoint_name]]
+    step_name <- paste0("fixed_", endpoint_name)
+    seed <- analysis_seed("12-second-line", step_name, imputation = index, retry = 0L)
+    retry_seed <- analysis_seed("12-second-line", step_name, imputation = index, retry = 1L)
 
     model <- stan_surv(
       formula = Surv(time_to_second_line_days, event) ~
@@ -147,14 +139,15 @@ for (endpoint_name in names(event_columns)) {
       prior = normal(location = rep(0, 6), scale = c(0.55, rep(2.5, 5))),
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
+      chains = mcmc$chains,
+      cores = mcmc$cores,
+      iter = mcmc$iterations,
+      warmup = mcmc$warmup,
+      adapt_delta = mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, retry_seed)
     saveRDS(model, model_path, compress = "xz")
   }
 }
@@ -165,8 +158,6 @@ for (endpoint_name in names(event_columns)) {
 ```{r}
 #| label: fit-hierarchical
 #| include: false
-hierarchical_seed_offset <- c(cause_specific = 5800L, composite = 5900L)
-
 diagnoses <- here("analysis", "00-data", "results", "analysis-cohort.parquet") |>
   read_parquet() |>
   select(id, diagnosis)
@@ -196,7 +187,9 @@ for (index in seq_len(m)) {
     )
     if (file.exists(model_path)) next
 
-    seed <- index + hierarchical_seed_offset[[endpoint_name]]
+    step_name <- paste0("hierarchical_", endpoint_name)
+    seed <- analysis_seed("12-second-line", step_name, imputation = index, retry = 0L)
+    retry_seed <- analysis_seed("12-second-line", step_name, imputation = index, retry = 1L)
 
     model <- stan_surv(
       formula = Surv(time_to_second_line_days, event) ~
@@ -208,15 +201,15 @@ for (index in seq_len(m)) {
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
       prior_covariance = decov(),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
-      adapt_delta = 0.99,
+      chains = mcmc$chains,
+      cores = mcmc$cores,
+      iter = mcmc$iterations,
+      warmup = mcmc$warmup,
+      adapt_delta = mcmc$adapt_delta,
       refresh = 0L,
       seed = seed
     )
-    model <- refit_if_unconverged(model, seed)
+    model <- refit_if_unconverged(model, retry_seed)
     saveRDS(model, model_path, compress = "xz")
   }
 }

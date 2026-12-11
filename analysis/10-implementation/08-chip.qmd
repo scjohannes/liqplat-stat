@@ -35,14 +35,21 @@ samples <- read_parquet(
 )
 
 valid_mutations <- alterations |>
-  filter(alteration_type == "mutation", valid_ctdna_result %in% TRUE) |>
+  filter(as.logical(valid_ctdna_result) %in% TRUE) |>
   mutate(
     chip_classification = classify_chip_status(
       alteration_type,
       found_in_solid_biopsy,
       found_in_buffy_coat
+    ),
+    alteration_type_clean = tolower(trimws(as.character(alteration_type))),
+    alteration_type_clean = if_else(
+      alteration_type_clean %in% c("snv", "snp", "indel", "small_variant"),
+      "mutation",
+      alteration_type_clean
     )
-  )
+  ) |>
+  filter(alteration_type_clean == "mutation")
 
 # Table order and labels; the report matches these labels exactly.
 class_labels <- c(
@@ -96,18 +103,13 @@ chip_status_summary <- valid_mutations |>
 ```{r}
 #| label: chip-assumptions
 
-eligible_mutations <- valid_mutations |>
-  filter(
-    chip_classification %in% c(
-      "definite_chip",
-      "definite_non_chip",
-      "tissue_positive_buffy_missing",
-      "ctdna_only_unknown"
-    )
-  )
+# True min-max CHIP bounds across all valid mutations: possible germline is
+# excluded from CHIP in both bounds, and both ctDNA-only unknown and unresolved
+# mutations enter the uncertainty bracket.
+eligible_mutations <- valid_mutations
 
 valid_ctdna_patients <- samples |>
-  filter(valid_ctdna_result %in% TRUE, !is.na(id)) |>
+  filter(as.logical(valid_ctdna_result) %in% TRUE, !is.na(id)) |>
   pull(id) |>
   n_distinct()
 
@@ -117,8 +119,16 @@ chip_classes <- list(
   "Assume ctDNA-only unknowns are not CHIP" = "definite_chip",
   "Assume ctDNA-only unknowns are CHIP" = c(
     "definite_chip",
-    "ctdna_only_unknown"
+    "ctdna_only_unknown",
+    "unresolved"
   )
+)
+
+bound_definitions <- c(
+  "Assume ctDNA-only unknowns are not CHIP" =
+    "Lower bound: definite CHIP only (uncertain and unresolved treated as non-CHIP; possible germline excluded from CHIP)",
+  "Assume ctDNA-only unknowns are CHIP" =
+    "Upper bound: definite CHIP + ctDNA-only unknown + unresolved (possible germline excluded from CHIP)"
 )
 
 chip_assumption_summary <- imap(chip_classes, \(classes, assumption) {
@@ -127,6 +137,7 @@ chip_assumption_summary <- imap(chip_classes, \(classes, assumption) {
 
   tibble(
     assumption = assumption,
+    bound_definition = unname(bound_definitions[assumption]),
     chip_mutations = nrow(chip_rows),
     assumption_eligible_mutation_records = nrow(eligible_mutations),
     chip_mutation_percent = if_else(

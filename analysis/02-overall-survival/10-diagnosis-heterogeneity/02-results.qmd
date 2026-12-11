@@ -13,6 +13,7 @@ format: html
 
 library(rstanarm)
 library(survival)
+library(posterior)
 library(ggsurvfit)
 library(ggdist)
 library(knitr)
@@ -26,6 +27,8 @@ config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
 source(here("R", "survival.R"))
 source(here("R", "posterior.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "10-diagnosis-heterogeneity", "results"
@@ -33,8 +36,8 @@ results_dir <- here(
 figure_dir <- file.path(results_dir, "figures")
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
-n_curve_draws <- config$posterior_draws$supporting
-pred_seed <- config$seeds$survival + 550L
+n_draws <- as.integer(config$posterior_draws$single)
+n_curve_draws <- as.integer(config$posterior_draws$supporting)
 mcid <- config$analysis$hazard_ratio_mcid
 
 cohort <- read_parquet(
@@ -93,6 +96,12 @@ write_parquet(
 #| include: false
 
 draws_matrix <- as.matrix(fit)
+selected_draws <- stratified_draw_indices(
+  nrow(draws_matrix),
+  fit$stanfit@sim$chains,
+  n_draws
+)
+draws_matrix <- draws_matrix[selected_draws, , drop = FALSE]
 n_post_draws <- nrow(draws_matrix)
 
 beta_tx <- draws_matrix[, "tx"]
@@ -101,7 +110,11 @@ var_tx <- draws_matrix[, "Sigma[diagnosis:tx,tx]"]
 sd_intercept <- sqrt(var_intercept)
 sd_tx <- sqrt(var_tx)
 
-set.seed(pred_seed + 10L)
+set.seed(analysis_seed(
+  "02-overall-survival/10-diagnosis-heterogeneity",
+  "predictive-slope",
+  imputation = 0L
+))
 b_tx_new <- rnorm(n_post_draws, mean = 0, sd = sd_tx) # simulate one new diagnosis slope. Posterior predictive hazard ratio for a new unobserved diagnosis.
 
 hr_draws <- tibble(
@@ -168,6 +181,23 @@ write_parquet(
 write_parquet(
   heterogeneity_summary,
   file.path(results_dir, "heterogeneity-summary.parquet"),
+  compression = "zstd"
+)
+
+mc_diagnostics <- bind_rows(
+  estimand_mc_diagnostics(hr_draws$hazard_ratio) |>
+    mutate(estimand = "population_average_hazard_ratio", .before = 1),
+  estimand_mc_diagnostics(hr_draws$predictive_hazard_ratio) |>
+    mutate(estimand = "predictive_hazard_ratio", .before = 1),
+  estimand_mc_diagnostics(hr_draws$sd_intercept) |>
+    mutate(estimand = "intercept_sd", .before = 1),
+  estimand_mc_diagnostics(hr_draws$sd_tx) |>
+    mutate(estimand = "tx_slope_sd", .before = 1)
+)
+
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```
@@ -281,7 +311,11 @@ curves <- posterior_standardized_survival_draws(
   horizon = max_follow_up,
   n_points = 200L,
   n_draws = n_curve_draws,
-  seed = pred_seed
+  seed = analysis_seed(
+    "02-overall-survival/10-diagnosis-heterogeneity",
+    "curves",
+    imputation = 0L
+  )
 ) |>
   mutate(tx = as.integer(tx))
 
@@ -306,6 +340,11 @@ write_parquet(
 
 # Verify standardization equals patient-level averaging and that both diagnosis
 # random intercepts and treatment random slopes enter survival predictions.
+check_seed <- analysis_seed(
+  "02-overall-survival/10-diagnosis-heterogeneity",
+  "prediction-checks",
+  imputation = 0L
+)
 check_data <- cohort |>
   mutate(tx = 1)
 individual <- posterior_survfit_compatible(
@@ -316,7 +355,7 @@ individual <- posterior_survfit_compatible(
   standardise = FALSE,
   return_matrix = TRUE,
   draws = 100L,
-  seed = pred_seed
+  seed = check_seed
 )[[1]]
 standardized <- posterior_survfit_compatible(
   fit,
@@ -326,7 +365,7 @@ standardized <- posterior_survfit_compatible(
   standardise = TRUE,
   return_matrix = TRUE,
   draws = 100L,
-  seed = pred_seed
+  seed = check_seed
 )[[1]]
 averaging_error <- max(abs(rowMeans(individual) - as.numeric(standardized)))
 
@@ -340,7 +379,7 @@ pred_0 <- posterior_survfit_compatible(
   standardise = FALSE,
   return_matrix = TRUE,
   draws = 100L,
-  seed = pred_seed
+  seed = check_seed
 )[[1]]
 pred_1 <- posterior_survfit_compatible(
   fit,
@@ -350,7 +389,7 @@ pred_1 <- posterior_survfit_compatible(
   standardise = FALSE,
   return_matrix = TRUE,
   draws = 100L,
-  seed = pred_seed
+  seed = check_seed
 )[[1]]
 implied_log_hr <- log(-log(pred_1)) - log(-log(pred_0))
 intercept_contrast <- max(apply(pred_0, 1, \(x) diff(range(x))))

@@ -67,6 +67,7 @@ stopifnot(
   all(endpoint$pfs_exclusion_reason %in% c(
     "included", "progression_before_randomization", "no_positive_follow_up"
   )),
+  all(!endpoint$pfs_in_analysis[endpoint$event_on_randomization_day]),
   all(endpoint$event_pfs ==
         endpoint$event_progression + endpoint$event_death_before_progression),
   all(endpoint$event_pfs >= endpoint$event_progression),
@@ -99,7 +100,12 @@ stopifnot(
 )
 
 endpoint_audit <- endpoint |>
-  count(tx, pfs_exclusion_reason, name = "participants")
+  summarise(
+    participants = n(),
+    event_on_randomization_day = sum(event_on_randomization_day),
+    post_mortem_event_date = sum(post_mortem_event_date),
+    .by = c(tx, pfs_exclusion_reason)
+  )
 
 event_counts <- endpoint |>
   filter(pfs_in_analysis) |>

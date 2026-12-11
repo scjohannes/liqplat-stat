@@ -14,8 +14,11 @@ library(here)
 library(arrow)
 library(yaml)
 library(rstanarm)
+library(posterior)
 library(mice)
 library(tidyverse)
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
@@ -45,7 +48,7 @@ prepared <- read_parquet(
   as.data.frame() |>
   mutate(
     gender = factor(gender),
-    age_scaled = (age - mean(age)) / sd(age),
+    age_scaled = (age - mean(age, na.rm = TRUE)) / sd(age, na.rm = TRUE),
     ecog_fstcnt = factor(if_else(ecog_fstcnt == 4, 3, ecog_fstcnt)),
     plan_fstcnt_coded = fct_lump_n(factor(plan_fstcnt_coded), n = 4),
     diagnosis_group = fct_lump_n(factor(diagnosis), n = 4)
@@ -59,6 +62,11 @@ prepared <- read_parquet(
 #| include: false
 
 if (!file.exists(vital_status_model_path)) {
+  stopifnot(
+    "Day-0 deaths must not be silently dropped." =
+      all(prepared$event_death[prepared$survival_time_days == 0] == 0L)
+  )
+
   vital_status_data <- prepared |>
     filter(survival_time_days > 0)
 
@@ -67,26 +75,51 @@ if (!file.exists(vital_status_model_path)) {
     data = vital_status_data
   ))[-1L]
 
-  # survival::Surv stays qualified: OS 03-death-at-26-weeks predicts from this
-  # saved model without attaching survival.
-  vital_status_model <- stan_surv(
-    formula = survival::Surv(survival_time_days, event_death) ~
-      tx + age_scaled + gender + diagnosis_group + stage_binary,
-    data = vital_status_data,
-    basehaz = "ms",
-    basehaz_ops = list(df = 5),
-    prior = normal(
-      location = rep(0, length(vital_status_terms)),
-      scale = ifelse(vital_status_terms == "tx", 0.55, 2.5)
+  attempts <- list(
+    list(
+      iter = config$mcmc$iterations,
+      warmup = config$mcmc$warmup,
+      adapt_delta = config$mcmc$adapt_delta,
+      seed = analysis_seed("qol-landmark", "vital-status-fit", imputation = 0L, retry = 0L)
     ),
-    prior_intercept = normal(0, 20),
-    prior_aux = dirichlet(1),
-    chains = 4L,
-    cores = 4L,
-    iter = 2000L,
-    warmup = 1000L,
-    seed = config$seeds$qol + 100
+    list(
+      iter = config$mcmc$retry_iterations,
+      warmup = config$mcmc$retry_warmup,
+      adapt_delta = config$mcmc$retry_adapt_delta,
+      seed = analysis_seed("qol-landmark", "vital-status-fit", imputation = 0L, retry = 1L)
+    )
   )
+
+  for (attempt in attempts) {
+    # survival::Surv stays qualified: OS 03-death-at-26-weeks predicts from this
+    # saved model without attaching survival.
+    vital_status_model <- stan_surv(
+      formula = survival::Surv(survival_time_days, event_death) ~
+        tx + age_scaled + gender + diagnosis_group + stage_binary,
+      data = vital_status_data,
+      basehaz = "ms",
+      basehaz_ops = list(df = 5),
+      prior = normal(
+        location = rep(0, length(vital_status_terms)),
+        scale = ifelse(vital_status_terms == "tx", 0.55, 2.5)
+      ),
+      prior_intercept = normal(0, 20),
+      prior_aux = dirichlet(1),
+      chains = config$mcmc$chains,
+      cores = config$mcmc$cores,
+      iter = attempt$iter,
+      warmup = attempt$warmup,
+      adapt_delta = attempt$adapt_delta,
+      seed = attempt$seed
+    )
+
+    fit_dx <- stan_fit_diagnostics(vital_status_model, thresholds = config$diagnostics)
+    if (isTRUE(fit_dx$passed)) break
+  }
+
+  if (!isTRUE(fit_dx$passed)) {
+    stop("The dedicated QoL vital-status survival model did not converge.")
+  }
 
   saveRDS(vital_status_model, vital_status_model_path, compress = "xz")
 }
@@ -98,22 +131,27 @@ vital_status_model <- readRDS(vital_status_model_path)
 #| label: check-vital-status-model
 #| include: false
 
+vital_fit_diagnostics <- stan_fit_diagnostics(
+  vital_status_model,
+  thresholds = config$diagnostics
+)
+if (!isTRUE(vital_fit_diagnostics$passed)) {
+  stop("The dedicated QoL vital-status survival model did not converge.")
+}
+
 vital_status_diagnostics <- summary(vital_status_model) |>
   as.data.frame() |>
   rownames_to_column("parameter") |>
   relocate(parameter, .after = last_col())
 
-rhat <- vital_status_diagnostics$Rhat
-n_eff <- vital_status_diagnostics$n_eff
-
-if (any(rhat[is.finite(rhat)] > config$diagnostics$max_rhat) ||
-    any(n_eff[is.finite(n_eff)] < config$diagnostics$min_ess_bulk)) {
-  stop("The dedicated QoL vital-status survival model did not converge.")
-}
-
 write_parquet(
   vital_status_diagnostics,
   file.path(results_dir, "vital-status-diagnostics.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  vital_fit_diagnostics,
+  file.path(results_dir, "vital-status-fit-diagnostics.parquet"),
   compression = "zstd"
 )
 ```
@@ -143,34 +181,45 @@ for (index in seq_len(config$imputation$m_main)) {
 
   # Day-182 survival probability for each unresolved participant, from one
   # posterior draw, conditional on survival to the censoring day.
-  predicted_survival <- posterior_survfit(
-    vital_status_model,
-    newdata = unresolved,
-    type = "surv",
-    times = config$analysis$horizon_days,
-    condition = TRUE,
-    last_time = "survival_time_days",
-    standardise = FALSE,
-    extrapolate = FALSE,
-    draws = 1L,
-    seed = config$seeds$qol + (index - 1) * 1000 + 120,
-    return_matrix = TRUE
-  )
-  conditional_survival <- as.numeric(predicted_survival[[1L]][1L, ])
-
-  set.seed(config$seeds$qol + (index - 1) * 1000 + 140)
-  vital_status_draws <- tibble(
-    id = unresolved$id,
-    imputation = index,
-    censoring_day = unresolved$survival_time_days,
-    conditional_survival = conditional_survival,
-    death_probability = 1 - conditional_survival,
-    death_182 = rbinom(
-      n = nrow(unresolved),
-      size = 1L,
-      prob = death_probability
+  if (nrow(unresolved) > 0L) {
+    predicted_survival <- posterior_survfit(
+      vital_status_model,
+      newdata = unresolved,
+      type = "surv",
+      times = config$analysis$horizon_days,
+      condition = TRUE,
+      last_time = "survival_time_days",
+      standardise = FALSE,
+      extrapolate = FALSE,
+      draws = 1L,
+      seed = analysis_seed("qol-landmark", "vital-status-survfit", imputation = index),
+      return_matrix = TRUE
     )
-  )
+    conditional_survival <- as.numeric(predicted_survival[[1L]][1L, ])
+
+    set.seed(analysis_seed("qol-landmark", "vital-status-bernoulli", imputation = index))
+    vital_status_draws <- tibble(
+      id = unresolved$id,
+      imputation = index,
+      censoring_day = unresolved$survival_time_days,
+      conditional_survival = conditional_survival,
+      death_probability = 1 - conditional_survival,
+      death_182 = rbinom(
+        n = nrow(unresolved),
+        size = 1L,
+        prob = death_probability
+      )
+    )
+  } else {
+    vital_status_draws <- tibble(
+      id = prepared$id[0L],
+      imputation = integer(0),
+      censoring_day = prepared$survival_time_days[0L],
+      conditional_survival = numeric(0),
+      death_probability = numeric(0),
+      death_182 = integer(0)
+    )
+  }
 
   # Column order sets the MICE visit sequence; keep it.
   imputation_data <- prepared |>
@@ -200,7 +249,7 @@ for (index in seq_len(config$imputation$m_main)) {
     method = methods,
     predictorMatrix = predictors,
     donors = config$imputation$donors,
-    seed = config$seeds$imputation + (index - 1) * 1000 + 200,
+    seed = analysis_seed("qol-landmark", "mice", imputation = index),
     printFlag = FALSE
   )
 

@@ -21,6 +21,7 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "markov.R"))
+source(here("R", "seeds.R"))
 
 indices <- seq_len(config$imputation$m_supporting)
 
@@ -39,14 +40,17 @@ dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
 #| label: model-specification
 #| include: false
 
-# 3,000 retained draws in total: per chain, 750 warmup + 750 sampling iterations.
-default_warmup <- as.integer(3000L / config$markov$chains)
-default_iterations <- 2L * default_warmup
-
-attempt_iterations <- c(
-  default_iterations,
-  config$markov$retry_iterations,
-  config$markov$final_retry_iterations
+attempt_settings <- list(
+  list(
+    iterations = config$mcmc$iterations,
+    warmup = config$mcmc$warmup,
+    adapt_delta = config$mcmc$adapt_delta
+  ),
+  list(
+    iterations = config$mcmc$retry_iterations,
+    warmup = config$mcmc$retry_warmup,
+    adapt_delta = config$mcmc$retry_adapt_delta
+  )
 )
 
 pcontrast_tx <- list(
@@ -94,18 +98,17 @@ for (index in indices) {
   dd <- datadist(data)
   options(datadist = "dd")
 
-  fit_seed <- config$seeds$supporting + (index - 1) * 1000 + 500
   fit_attempts <- list()
   failure_reason <- NULL
 
-  for (attempt in seq_along(attempt_iterations)) {
-    iterations <- attempt_iterations[attempt]
-    warmup <- as.integer(iterations / 2L)
+  for (attempt in seq_along(attempt_settings)) {
+    settings <- attempt_settings[[attempt]]
+    iterations <- settings$iterations
+    warmup <- settings$warmup
     refit_reason <- if (attempt == 1L) {
       "Initial fit"
     } else {
-      previous_fit <- if (attempt == 2L) "Initial fit" else "Refit"
-      paste0(previous_fit, " failed diagnostics: ", failure_reason)
+      paste0("Initial fit failed diagnostics: ", failure_reason)
     }
 
     model <- mostm(
@@ -114,18 +117,26 @@ for (index in indices) {
       engine = "blrm",
       id_var = "id",
       time_var = "week",
+      p_var = "yprev",
+      absorb = 8L,
       pcontrast = pcontrast_tx,
       ppo = ~week,
       cppo = function(y) as.numeric(as.character(y)),
-      chains = config$markov$chains,
+      chains = config$mcmc$chains,
       iter = iterations,
       warmup = warmup,
       refresh = 0L,
       backend = "cmdstan",
       loo = FALSE,
       sampling.args = list(
-        seed = fit_seed + (attempt - 1L) * 500000,
-        parallel_chains = config$markov$chains
+        seed = analysis_seed(
+          "qol-longitudinal-adjusted",
+          "fit",
+          imputation = index,
+          retry = attempt - 1L
+        ),
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = settings$adapt_delta
       )
     )
 
@@ -133,46 +144,57 @@ for (index in indices) {
 
     # Record why the attempt failed, in words, for the audit log.
     thresholds <- config$diagnostics
-    rhat <- keep(diagnostics$summary$rhat, is.finite)
-    ess_bulk <- keep(diagnostics$summary$ess_bulk, is.finite)
-    ess_tail <- keep(diagnostics$summary$ess_tail, is.finite)
+    fixed_vars <- colnames(model$draws)
+    fixed_summary <- diagnostics$summary |>
+      filter(variable %in% fixed_vars)
 
     failure_reasons <- c(
-      if (length(rhat) == 0L) {
+      if (nrow(fixed_summary) == 0L || any(!is.finite(fixed_summary$rhat))) {
         "R-hat was unavailable"
-      } else if (max(rhat) > thresholds$max_rhat) {
+      } else if (max(fixed_summary$rhat) > thresholds$max_rhat) {
         sprintf(
           "maximum R-hat %.4f exceeded %.4f",
-          max(rhat),
+          max(fixed_summary$rhat),
           thresholds$max_rhat
         )
       },
-      if (length(ess_bulk) == 0L) {
+      if (!is.na(diagnostics$sigmag_max_rhat) &&
+        (!is.finite(diagnostics$sigmag_max_rhat) ||
+          diagnostics$sigmag_max_rhat > thresholds$max_nuisance_rhat)) {
+        sprintf(
+          "random-intercept SD R-hat %.4f exceeded %.4f",
+          diagnostics$sigmag_max_rhat,
+          thresholds$max_nuisance_rhat
+        )
+      },
+      if (nrow(fixed_summary) == 0L || any(!is.finite(fixed_summary$ess_bulk))) {
         "bulk ESS was unavailable"
-      } else if (min(ess_bulk) < thresholds$min_ess_bulk) {
+      } else if (min(fixed_summary$ess_bulk) < thresholds$min_ess_bulk) {
         sprintf(
           "minimum bulk ESS %.1f was below %.1f",
-          min(ess_bulk),
+          min(fixed_summary$ess_bulk),
           thresholds$min_ess_bulk
         )
       },
-      if (length(ess_tail) == 0L) {
+      if (nrow(fixed_summary) == 0L || any(!is.finite(fixed_summary$ess_tail))) {
         "tail ESS was unavailable"
-      } else if (min(ess_tail) < thresholds$min_ess_tail) {
+      } else if (min(fixed_summary$ess_tail) < thresholds$min_ess_tail) {
         sprintf(
           "minimum tail ESS %.1f was below %.1f",
-          min(ess_tail),
+          min(fixed_summary$ess_tail),
           thresholds$min_ess_tail
         )
       },
-      if (diagnostics$divergent_transitions >
+      if (!is.finite(diagnostics$divergent_transitions) ||
+        diagnostics$divergent_transitions >
         thresholds$max_divergent_transitions) {
         paste(diagnostics$divergent_transitions, "divergent transitions")
       },
-      if (diagnostics$treedepth_exceeded > thresholds$max_treedepth_exceeded) {
+      if (!is.finite(diagnostics$treedepth_exceeded) ||
+        diagnostics$treedepth_exceeded > thresholds$max_treedepth_exceeded) {
         paste(diagnostics$treedepth_exceeded, "treedepth exceedances")
       },
-      if (is.finite(diagnostics$min_bfmi) &&
+      if (!is.finite(diagnostics$min_bfmi) ||
         diagnostics$min_bfmi < thresholds$min_bfmi) {
         sprintf(
           "minimum E-BFMI %.3f was below %.3f",

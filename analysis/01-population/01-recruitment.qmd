@@ -43,7 +43,7 @@ recruitment_summary <- tibble(
     nrow(randomized),
     sum(randomized$group_assignment == 1),
     sum(randomized$group_assignment == 0),
-    sum(!is.na(randomized$informed_consent_date))
+    sum(randomized$group_assignment == 1 & !is.na(randomized$informed_consent_date))
   )
 )
 

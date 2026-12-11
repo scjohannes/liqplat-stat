@@ -39,7 +39,9 @@ all_discussions <- read_parquet(
 accepted <- cohort |>
   filter(invitation_accepted == 1L) |>
   left_join(
-    all_discussions |> filter(status == "discussed") |> count(id, name = "n_discussed"),
+    all_discussions |>
+      filter(status == "discussed", day >= 0) |>
+      count(id, name = "n_discussed"),
     by = "id"
   ) |>
   mutate(
@@ -185,10 +187,12 @@ stopifnot(
 with_results <- discussed |>
   filter(ctdna_results_available %in% 1L) |>
   mutate(
-    n_appraisals = rowSums(pick(all_of(appraisal_flags))),
+    n_appraisals = rowSums(pick(all_of(appraisal_flags)), na.rm = TRUE),
     appraisal_combination = pick(all_of(appraisal_flags)) |>
       as.matrix() |>
-      apply(1, \(ticked) str_flatten(appraisal_flags[ticked == 1L], " + ")) |>
+      apply(1, \(ticked) {
+        str_flatten(appraisal_flags[!is.na(ticked) & ticked == 1L], " + ")
+      }) |>
       na_if("")
   )
 ```
@@ -310,18 +314,29 @@ samples_by_discussion <- accepted |>
   ) |>
   count(valid_samples, discussed, died, name = "patients")
 
-samples_before_first <- valid_samples |>
-  inner_join(filter(first_discussions, id %in% accepted$id), by = "id") |>
-  filter(sample_date <= mtb_date) |>
-  summarise(
-    valid_samples = pmin(n(), 3L),
-    latest_baseline = baseline[which.max(sample_date)] == 1L,
-    .by = id
+first_accepter_discussions <- first_discussions |>
+  filter(id %in% accepted$id)
+
+samples_before_first <- first_accepter_discussions |>
+  left_join(
+    valid_samples |>
+      inner_join(first_accepter_discussions, by = "id") |>
+      filter(sample_date <= mtb_date) |>
+      summarise(
+        valid_samples = pmin(n(), 3L),
+        latest_baseline = baseline[which.max(sample_date)] == 1L,
+        .by = id
+      ),
+    by = "id"
+  ) |>
+  mutate(
+    valid_samples = coalesce(valid_samples, 0L),
+    latest_baseline = coalesce(latest_baseline, FALSE)
   ) |>
   count(valid_samples, latest_baseline, name = "patients")
 
 stopifnot(
-  "Every first discussion of an accepter needs a valid sample before it." =
+  "Every discussed accepter must appear in samples_before_first." =
     sum(samples_before_first$patients) ==
       sum(filter(samples_by_discussion, discussed)$patients)
 )
@@ -428,7 +443,9 @@ appraisal_by_situation <- with_results |>
 #| label: mtb-rising
 
 rising <- with_results |>
-  mutate(rising = if_else(ctdna_rising == 1L, "rising", "not_rising")) |>
+  mutate(
+    rising = if_else(coalesce(ctdna_rising == 1L, FALSE), "rising", "not_rising")
+  ) |>
   summarise(
     discussions = n(),
     targeted_therapy = sum(targeted_therapy_recommended %in% recommended),
@@ -450,10 +467,28 @@ rising <- with_results |>
 
 recommended_drugs <- discussed |>
   select(group, id, discussion_id, starts_with("recommended_atc_")) |>
-  pivot_longer(starts_with("recommended_atc_"), values_to = "atc", values_drop_na = TRUE)
+  pivot_longer(starts_with("recommended_atc_"), values_to = "atc", values_drop_na = TRUE) |>
+  mutate(atc = toupper(trimws(as.character(atc)))) |>
+  filter(nzchar(atc))
 
 atc_subgroups <- tribble(
   ~subgroup, ~subgroup_name,
+  "L01AA", "Nitrogen mustard analogues",
+  "L01AB", "Alkyl sulfonates",
+  "L01AC", "Ethylene imines",
+  "L01AD", "Nitrosoureas",
+  "L01AX", "Other alkylating agents",
+  "L01BA", "Folic acid analogues",
+  "L01BB", "Purine analogues",
+  "L01BC", "Pyrimidine analogues",
+  "L01CA", "Vinca alkaloids and analogues",
+  "L01CB", "Podophyllotoxin derivatives",
+  "L01CD", "Taxanes",
+  "L01CE", "Topoisomerase 1 (TOP1) inhibitors",
+  "L01CX", "Other plant alkaloids and natural products",
+  "L01DA", "Actinomycines",
+  "L01DB", "Anthracyclines and related substances",
+  "L01DC", "Other cytotoxic antibiotics",
   "L01EA", "BCR-ABL tyrosine kinase inhibitors",
   "L01EB", "EGFR tyrosine kinase inhibitors",
   "L01EC", "BRAF inhibitors",
@@ -467,17 +502,70 @@ atc_subgroups <- tribble(
   "L01EL", "BTK inhibitors",
   "L01EM", "PI3K inhibitors",
   "L01EN", "FGFR tyrosine kinase inhibitors",
+  "L01EP", "RET tyrosine kinase inhibitors",
+  "L01EQ", "MET tyrosine kinase inhibitors",
+  "L01ER", "ROS1 tyrosine kinase inhibitors",
   "L01EX", "Other protein kinase inhibitors",
+  "L01FA", "CD20 inhibitors",
+  "L01FB", "CD22 inhibitors",
+  "L01FC", "CD38 inhibitors",
   "L01FD", "HER2 antibodies",
   "L01FE", "EGFR antibodies",
   "L01FF", "PD-1/PD-L1 inhibitors",
+  "L01FG", "VEGF/VEGFR inhibitors",
+  "L01FX", "Other monoclonal antibodies and antibody drug conjugates",
+  "L01FY", "Combinations of monoclonal antibodies and antibody drug conjugates",
+  "L01XA", "Platinum compounds",
+  "L01XB", "Methylhydrazines",
+  "L01XC", "Monoclonal antibodies",
+  "L01XD", "Sensitizers used in photodynamic/radiation therapy",
+  "L01XE", "Protein kinase inhibitors",
+  "L01XF", "Retinoids for cancer treatment",
+  "L01XG", "Proteasome inhibitors",
+  "L01XH", "Histone deacetylase (HDAC) inhibitors",
+  "L01XJ", "Hedgehog pathway inhibitors",
   "L01XK", "PARP inhibitors",
-  "L01XX", "Other antineoplastic agents"
+  "L01XL", "Antineoplastic cell and gene therapy",
+  "L01XX", "Other antineoplastic agents",
+  "L01XY", "Combinations of antineoplastic agents",
+  "L02AA", "Estrogens",
+  "L02AB", "Progestogens",
+  "L02AE", "Gonadotropin releasing hormone analogues",
+  "L02BA", "Anti-estrogens",
+  "L02BB", "Anti-androgens",
+  "L02BG", "Aromatase inhibitors",
+  "L02BX", "Other hormone antagonists and related agents",
+  "L03AA", "Colony stimulating factors",
+  "L03AB", "Interferons",
+  "L03AC", "Interleukins",
+  "L03AX", "Other immunostimulants",
+  "L04AA", "Selective immunosuppressants",
+  "L04AX", "Other immunosuppressants",
+  "V10XA", "Iodine (131I) compounds",
+  "V10XX", "Various therapeutic radiopharmaceuticals"
 )
 
-atc_summary <- recommended_drugs |>
-  mutate(subgroup = str_sub(atc, 1, 5)) |>
+recommended_drugs_mapped <- recommended_drugs |>
+  mutate(
+    standard_atc_code = str_detect(atc, "^[A-Z][0-9]{2}[A-Z]{2}[0-9]{2}$"),
+    subgroup = str_sub(atc, 1, 5)
+  ) |>
   left_join(atc_subgroups, by = "subgroup") |>
+  mutate(
+    prefix_unmapped = is.na(subgroup_name),
+    subgroup_name = coalesce(subgroup_name, paste("ATC", subgroup))
+  )
+
+atc_qc <- tibble(
+  total_recommended_drugs = nrow(recommended_drugs_mapped),
+  nonstandard_atc_codes = sum(!recommended_drugs_mapped$standard_atc_code),
+  unmapped_prefix_records = sum(recommended_drugs_mapped$prefix_unmapped),
+  unmapped_distinct_prefixes = n_distinct(
+    recommended_drugs_mapped$subgroup[recommended_drugs_mapped$prefix_unmapped]
+  )
+)
+
+atc_summary <- recommended_drugs_mapped |>
   summarise(
     drugs = n(),
     discussions = n_distinct(discussion_id),
@@ -485,12 +573,6 @@ atc_summary <- recommended_drugs |>
     .by = c(group, subgroup, subgroup_name)
   ) |>
   arrange(group, desc(drugs), subgroup)
-
-stopifnot(
-  "Recommended drugs must be 7-character ATC codes." =
-    all(str_detect(recommended_drugs$atc, "^[A-Z][0-9]{2}[A-Z]{2}[0-9]{2}$")),
-  "Every ATC subgroup needs a name." = !anyNA(atc_summary$subgroup_name)
-)
 ```
 
 ### Attendance
@@ -531,6 +613,7 @@ list(
   "mtb-appraisal-by-situation" = appraisal_by_situation,
   "mtb-rising" = rising,
   "mtb-atc" = atc_summary,
+  "mtb-atc-qc" = atc_qc,
   "mtb-attendance" = attendance
 ) |>
   iwalk(\(data, name) {
@@ -561,4 +644,12 @@ volume |>
 #| echo: false
 
 kable(rising)
+```
+
+```{r}
+#| label: tbl-mtb-atc-qc
+#| tbl-cap: "ATC code mapping quality control"
+#| echo: false
+
+kable(atc_qc)
 ```

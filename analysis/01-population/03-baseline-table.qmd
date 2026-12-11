@@ -16,7 +16,7 @@ library(tidyverse)
 
 source(here("R", "covariates.R"))
 
-private_dir <- here("data", "private")
+data_dir <- here("analysis", "00-data", "results")
 results_dir <- here("analysis", "01-population", "results")
 dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
 ```
@@ -24,10 +24,10 @@ dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
 ```{r}
 #| label: read
 
-cohort <- read_parquet(here(private_dir, "cohort_follow_up.parquet")) |>
+cohort <- read_parquet(here(data_dir, "analysis-cohort.parquet")) |>
   as.data.frame()
 
-qol <- read_parquet(here(private_dir, "qol.parquet")) |>
+qol <- read_parquet(here(data_dir, "analysis-qol.parquet")) |>
   as.data.frame()
 
 # The first-contact date is exported as date_visit (legacy name visit_date).
@@ -143,7 +143,7 @@ cohort <- cohort |>
     )
   )
 
-if (any(str_detect(cohort$diagnosis, "^SNM_"))) {
+if (any(str_detect(cohort$diagnosis, "^SNM_"), na.rm = TRUE)) {
   stop("Add labels for unmapped diagnosis codes.")
 }
 
@@ -168,7 +168,7 @@ footnote <- paste(
   "PROMs are considered up to 14 days after first contact.",
   "QL2: higher scores indicate better QoL.",
   "Per EORTC scoring, one available item is sufficient; both missing gives a missing score.",
-  "mGPS uses baseline CRP and albumin; missing either gives a missing score.",
+  "mGPS is 0 when baseline CRP <= 10 mg/L regardless of albumin; missing CRP, or CRP > 10 mg/L with missing albumin, gives a missing score.",
   "Percentages include missing observations in the denominator."
 )
 

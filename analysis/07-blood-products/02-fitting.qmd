@@ -22,6 +22,9 @@ library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+source(here("R", "count-models.R"))
 
 results_dir <- here("analysis", "07-blood-products", "results")
 
@@ -43,53 +46,6 @@ gamma_shape_prior <- c(coefficient_prior, prior(gamma(0.01, 0.01), class = "shap
 zi_prior <- c(coefficient_prior, prior(normal(0, 2.5), class = "b", dpar = "zi"))
 ```
 
-## Convergence rule
-
-```{r}
-#| label: convergence-rule
-
-thresholds <- config$diagnostics
-
-fit_diagnostics <- function(fit) {
-  draw_summary <- summarise_draws(fit, "rhat", "ess_bulk", "ess_tail")
-  nuts <- nuts_params(fit)
-  max_treedepth <- control_params(fit)$max_treedepth
-
-  tibble(
-    iterations = fit$fit@sim$iter,
-    max_rhat = max(draw_summary$rhat),
-    min_ess_bulk = min(draw_summary$ess_bulk),
-    min_ess_tail = min(draw_summary$ess_tail),
-    divergences = sum(nuts$Value[nuts$Parameter == "divergent__"]),
-    treedepth_hits = sum(
-      nuts$Value[nuts$Parameter == "treedepth__"] >= max_treedepth
-    ),
-    min_bfmi = min(rstan::get_bfmi(fit$fit))
-  )
-}
-
-passes_thresholds <- function(diagnostics) {
-  with(diagnostics, coalesce(
-    max_rhat <= thresholds$max_rhat &
-      min_ess_bulk >= thresholds$min_ess_bulk &
-      min_ess_tail >= thresholds$min_ess_tail &
-      divergences <= thresholds$max_divergent_transitions &
-      treedepth_hits <= thresholds$max_treedepth_exceeded &
-      min_bfmi >= thresholds$min_bfmi,
-    FALSE
-  ))
-}
-
-refit_unconverged <- function(fits, seed) {
-  imap(fits, \(fit, index) {
-    if (passes_thresholds(fit_diagnostics(fit))) {
-      return(fit)
-    }
-    update(fit, iter = 4000L, seed = seed + 500000L + index, refresh = 0L)
-  })
-}
-```
-
 ## All blood products
 
 ```{r}
@@ -99,31 +55,32 @@ blood_products_adjusted_path <- file.path(results_dir, "model-blood_products-adj
 blood_products_unadjusted_path <- file.path(results_dir, "model-blood_products-unadjusted.rds")
 
 if (!file.exists(blood_products_adjusted_path)) {
-  # brm_multiple() seeds only compilation; seed R's RNG for the Stan seeds.
-  set.seed(config$seeds$supporting + 2401L)
-
-  blood_products_adjusted_fits <- brm_multiple(
+  blood_products_adjusted_fits <- fit_brms_imputations(
     bf(
       n_blood_products ~ tx + splines::ns(hemoglobin, df = 2) +
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
         splines::ns(log(creatinine), df = 2) + ecog_group +
         offset(log(exposure_days))
     ),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = negbinomial(),
     prior = gamma_shape_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2401L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "07-blood-products",
+    step = "fit-blood_products-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  blood_products_adjusted_fits <- refit_unconverged(
+  blood_products_adjusted_fits <- refit_unconverged_brms(
     blood_products_adjusted_fits,
-    seed = config$seeds$supporting + 2401L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-blood_products-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(blood_products_adjusted_fits, blood_products_adjusted_path, compress = "xz")
@@ -135,17 +92,31 @@ if (!file.exists(blood_products_unadjusted_path)) {
     data = blood_data,
     family = negbinomial(),
     prior = coefficient_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2402L,
+    seed = analysis_seed(
+      "07-blood-products",
+      "fit-blood_products-unadjusted",
+      imputation = 0L
+    ),
     refresh = 0L
   ))
 
-  blood_products_unadjusted_fits <- refit_unconverged(
+  blood_products_unadjusted_fits <- refit_unconverged_brms(
     blood_products_unadjusted_fits,
-    seed = config$seeds$supporting + 2402L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-blood_products-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(blood_products_unadjusted_fits, blood_products_unadjusted_path, compress = "xz")
@@ -164,30 +135,32 @@ erythrocytes_adjusted_path <- file.path(results_dir, "model-erythrocytes-adjuste
 erythrocytes_unadjusted_path <- file.path(results_dir, "model-erythrocytes-unadjusted.rds")
 
 if (!file.exists(erythrocytes_adjusted_path)) {
-  set.seed(config$seeds$supporting + 2403L)
-
-  erythrocytes_adjusted_fits <- brm_multiple(
+  erythrocytes_adjusted_fits <- fit_brms_imputations(
     bf(
       n_erythrocyte_concentrates ~ tx + splines::ns(hemoglobin, df = 2) +
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
         splines::ns(log(creatinine), df = 2) + ecog_group +
         offset(log(exposure_days))
     ),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = negbinomial(),
     prior = coefficient_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2403L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "07-blood-products",
+    step = "fit-erythrocytes-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  erythrocytes_adjusted_fits <- refit_unconverged(
+  erythrocytes_adjusted_fits <- refit_unconverged_brms(
     erythrocytes_adjusted_fits,
-    seed = config$seeds$supporting + 2403L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-erythrocytes-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(erythrocytes_adjusted_fits, erythrocytes_adjusted_path, compress = "xz")
@@ -199,17 +172,31 @@ if (!file.exists(erythrocytes_unadjusted_path)) {
     data = blood_data,
     family = negbinomial(),
     prior = gamma_shape_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2404L,
+    seed = analysis_seed(
+      "07-blood-products",
+      "fit-erythrocytes-unadjusted",
+      imputation = 0L
+    ),
     refresh = 0L
   ))
 
-  erythrocytes_unadjusted_fits <- refit_unconverged(
+  erythrocytes_unadjusted_fits <- refit_unconverged_brms(
     erythrocytes_unadjusted_fits,
-    seed = config$seeds$supporting + 2404L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-erythrocytes-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(erythrocytes_unadjusted_fits, erythrocytes_unadjusted_path, compress = "xz")
@@ -232,17 +219,31 @@ if (!file.exists(thrombocytes_unadjusted_path)) {
     data = blood_data,
     family = negbinomial(),
     prior = coefficient_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2406L,
+    seed = analysis_seed(
+      "07-blood-products",
+      "fit-thrombocytes-unadjusted",
+      imputation = 0L
+    ),
     refresh = 0L
   ))
 
-  thrombocytes_unadjusted_fits <- refit_unconverged(
+  thrombocytes_unadjusted_fits <- refit_unconverged_brms(
     thrombocytes_unadjusted_fits,
-    seed = config$seeds$supporting + 2406L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-thrombocytes-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(thrombocytes_unadjusted_fits, thrombocytes_unadjusted_path, compress = "xz")
@@ -262,9 +263,7 @@ zi_erythrocytes_adjusted_path <- file.path(results_dir, "model-zi-erythrocytes-a
 zi_erythrocytes_unadjusted_path <- file.path(results_dir, "model-zi-erythrocytes-unadjusted.rds")
 
 if (!file.exists(zi_blood_products_adjusted_path)) {
-  set.seed(config$seeds$supporting + 2411L)
-
-  zi_blood_products_adjusted_fits <- brm_multiple(
+  zi_blood_products_adjusted_fits <- fit_brms_imputations(
     bf(
       n_blood_products ~ tx + splines::ns(hemoglobin, df = 2) +
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
@@ -274,21 +273,25 @@ if (!file.exists(zi_blood_products_adjusted_path)) {
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
         splines::ns(log(creatinine), df = 2) + ecog_group
     ),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2411L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "07-blood-products",
+    step = "fit-zi-blood_products-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  zi_blood_products_adjusted_fits <- refit_unconverged(
+  zi_blood_products_adjusted_fits <- refit_unconverged_brms(
     zi_blood_products_adjusted_fits,
-    seed = config$seeds$supporting + 2411L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-zi-blood_products-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_blood_products_adjusted_fits, zi_blood_products_adjusted_path, compress = "xz")
@@ -300,26 +303,38 @@ if (!file.exists(zi_blood_products_unadjusted_path)) {
     data = blood_data,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2412L,
+    seed = analysis_seed(
+      "07-blood-products",
+      "fit-zi-blood_products-unadjusted",
+      imputation = 0L
+    ),
     refresh = 0L
   ))
 
-  zi_blood_products_unadjusted_fits <- refit_unconverged(
+  zi_blood_products_unadjusted_fits <- refit_unconverged_brms(
     zi_blood_products_unadjusted_fits,
-    seed = config$seeds$supporting + 2412L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-zi-blood_products-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_blood_products_unadjusted_fits, zi_blood_products_unadjusted_path, compress = "xz")
 }
 
 if (!file.exists(zi_erythrocytes_adjusted_path)) {
-  set.seed(config$seeds$supporting + 2413L)
-
-  zi_erythrocytes_adjusted_fits <- brm_multiple(
+  zi_erythrocytes_adjusted_fits <- fit_brms_imputations(
     bf(
       n_erythrocyte_concentrates ~ tx + splines::ns(hemoglobin, df = 2) +
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
@@ -329,21 +344,25 @@ if (!file.exists(zi_erythrocytes_adjusted_path)) {
         splines::ns(platelet_count, df = 2) + splines::ns(age, df = 2) +
         splines::ns(log(creatinine), df = 2) + ecog_group
     ),
-    data = completed_datasets,
+    datasets = completed_datasets,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
-    backend = "stanli",
-    seed = config$seeds$supporting + 2413L,
-    combine = FALSE,
-    refresh = 0L
+    analysis = "07-blood-products",
+    step = "fit-zi-erythrocytes-adjusted",
+    mcmc_cfg = config$mcmc
   )
 
-  zi_erythrocytes_adjusted_fits <- refit_unconverged(
+  zi_erythrocytes_adjusted_fits <- refit_unconverged_brms(
     zi_erythrocytes_adjusted_fits,
-    seed = config$seeds$supporting + 2413L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-zi-erythrocytes-adjusted",
+      imputation = index,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_erythrocytes_adjusted_fits, zi_erythrocytes_adjusted_path, compress = "xz")
@@ -355,17 +374,31 @@ if (!file.exists(zi_erythrocytes_unadjusted_path)) {
     data = blood_data,
     family = zero_inflated_negbinomial(),
     prior = zi_prior,
-    chains = 4L,
-    iter = 2000L,
-    cores = 1L,
+    chains = as.integer(config$mcmc$chains),
+    iter = as.integer(config$mcmc$iterations),
+    warmup = as.integer(config$mcmc$warmup),
+    cores = as.integer(config$mcmc$cores),
+    control = list(adapt_delta = config$mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2414L,
+    seed = analysis_seed(
+      "07-blood-products",
+      "fit-zi-erythrocytes-unadjusted",
+      imputation = 0L
+    ),
     refresh = 0L
   ))
 
-  zi_erythrocytes_unadjusted_fits <- refit_unconverged(
+  zi_erythrocytes_unadjusted_fits <- refit_unconverged_brms(
     zi_erythrocytes_unadjusted_fits,
-    seed = config$seeds$supporting + 2414L
+    seed = \(index) analysis_seed(
+      "07-blood-products",
+      "fit-zi-erythrocytes-unadjusted",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = config$diagnostics,
+    retry_iter = config$mcmc$retry_iterations,
+    retry_adapt_delta = config$mcmc$retry_adapt_delta
   )
 
   saveRDS(zi_erythrocytes_unadjusted_fits, zi_erythrocytes_unadjusted_path, compress = "xz")
@@ -382,7 +415,7 @@ zi_erythrocytes_unadjusted_fits <- readRDS(zi_erythrocytes_unadjusted_path)
 ```{r}
 #| label: model-diagnostics
 
-blood_diagnostics <- list(
+model_diagnostics <- list(
   "All blood products, adjusted" = blood_products_adjusted_fits,
   "All blood products, unadjusted" = blood_products_unadjusted_fits,
   "Erythrocytes, adjusted" = erythrocytes_adjusted_fits,
@@ -393,19 +426,29 @@ blood_diagnostics <- list(
   "Erythrocytes, zero-inflated, adjusted" = zi_erythrocytes_adjusted_fits,
   "Erythrocytes, zero-inflated, unadjusted" = zi_erythrocytes_unadjusted_fits
 ) |>
-  map(\(fits) list_rbind(map(fits, fit_diagnostics), names_to = "imputation")) |>
-  list_rbind(names_to = "model") |>
-  mutate(passed = passes_thresholds(pick(everything())))
+  map(\(fits) {
+    map(fits, \(fit) as_tibble(stan_fit_diagnostics(fit, thresholds = config$diagnostics))) |>
+      list_rbind(names_to = "imputation")
+  }) |>
+  list_rbind(names_to = "model")
+
+write_parquet(
+  model_diagnostics,
+  file.path(results_dir, "diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(all(model_diagnostics$passed))
 ```
 
 ```{r}
 #| label: tbl-model-diagnostics
 #| tbl-cap: "Convergence diagnostics per model and imputation"
 
-kable(blood_diagnostics, digits = 3)
+kable(model_diagnostics, digits = 3)
 ```
 
-- Fits passing every threshold: `r sum(blood_diagnostics$passed)` of `r nrow(blood_diagnostics)`
+- Fits passing every threshold: `r sum(model_diagnostics$passed)` of `r nrow(model_diagnostics)`
 
 ```{r}
 #| label: tbl-combined-coefficients

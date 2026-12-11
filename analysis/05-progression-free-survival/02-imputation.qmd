@@ -16,6 +16,7 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 results_dir <- here("analysis", "05-progression-free-survival", "results")
@@ -48,6 +49,9 @@ fixed_methods <- make.method(fixed_data)
 fixed_methods[] <- ""
 fixed_methods[fixed_incomplete] <- "pmm"
 fixed_methods["ecog_fstcnt"] <- "polr"
+if ("gender" %in% fixed_incomplete) {
+  fixed_methods["gender"] <- "logreg"
+}
 
 fixed_predictors <- make.predictorMatrix(fixed_data)
 fixed_predictors[, c("id", "pfs_time_days")] <- 0
@@ -69,12 +73,20 @@ diagnosis_methods <- make.method(diagnosis_data)
 diagnosis_methods[] <- ""
 # ECOG is imputed as numeric, with the observed integer categories as donors.
 diagnosis_methods[diagnosis_incomplete] <- "2l.pmm"
+if ("gender" %in% diagnosis_incomplete) {
+  diagnosis_methods["gender"] <- "logreg"
+}
+
+diagnosis_2l <- setdiff(diagnosis_incomplete, "gender")
 
 diagnosis_predictors <- make.predictorMatrix(diagnosis_data)
 diagnosis_predictors[, c("id", "pfs_time_days")] <- 0
 diagnosis_predictors[!nzchar(diagnosis_methods), ] <- 0
 # -2 marks diagnosis_id as the cluster variable.
-diagnosis_predictors[diagnosis_incomplete, "diagnosis_id"] <- -2
+diagnosis_predictors[diagnosis_2l, "diagnosis_id"] <- -2
+if ("gender" %in% diagnosis_incomplete) {
+  diagnosis_predictors["gender", "diagnosis_id"] <- 0
+}
 ```
 
 ## Imputation
@@ -87,13 +99,13 @@ branches <- list(
     data = fixed_data,
     methods = fixed_methods,
     predictors = fixed_predictors,
-    seed = config$seeds$supporting + 2200
+    seed = analysis_seed("05-progression-free-survival", "imputation-fixed", imputation = 0L)
   ),
   diagnosis = list(
     data = diagnosis_data,
     methods = diagnosis_methods,
     predictors = diagnosis_predictors,
-    seed = config$seeds$supporting + 2201
+    seed = analysis_seed("05-progression-free-survival", "imputation-hierarchical", imputation = 0L)
   )
 )
 
@@ -118,7 +130,7 @@ imputations <- imap(branches, function(branch, adjustment) {
 })
 
 stopifnot(
-  all(imputations$diagnosis$predictorMatrix[diagnosis_incomplete, "diagnosis_id"] == -2)
+  all(imputations$diagnosis$predictorMatrix[diagnosis_2l, "diagnosis_id"] == -2)
 )
 ```
 

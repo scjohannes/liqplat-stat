@@ -20,6 +20,7 @@ library(tidyverse)
 config <- read_yaml(here("config", "analysis.yml"))
 # The passive MICE methods below call these helpers by name.
 source(here("R", "covariates.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 results_dir <- here("analysis", "06-best-supportive-care", "results")
@@ -58,6 +59,9 @@ fixed_methods[fixed_columns] <- ""
 fixed_methods["ecog_fstcnt"] <- "polr"
 fixed_methods["ecog_binary"] <- "~I(derive_ecog_binary(ecog_fstcnt))"
 fixed_methods["mgps"] <- "~I(derive_mgps(albumin, c_reactive_protein))"
+if (anyNA(fixed_data$gender)) {
+  fixed_methods["gender"] <- "logreg"
+}
 
 fixed_predictors <- make.predictorMatrix(fixed_data)
 fixed_predictors[fixed_columns, ] <- 0
@@ -76,7 +80,7 @@ if (!file.exists(fixed_path)) {
     m = m,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = config$seeds$supporting + 1700,
+    seed = analysis_seed("06-best-supportive-care", "imputation-fixed", imputation = 0L),
     printFlag = FALSE
   )
   saveRDS(imputation, fixed_path, compress = "xz")
@@ -178,12 +182,20 @@ hierarchical_methods <- make.method(hierarchical_data)
 hierarchical_methods[] <- ""
 # ECOG is imputed with a numeric working model.
 hierarchical_methods[hierarchical_incomplete] <- "2l.pmm"
+if ("gender" %in% hierarchical_incomplete) {
+  hierarchical_methods["gender"] <- "logreg"
+}
+
+hierarchical_2l <- setdiff(hierarchical_incomplete, "gender")
 
 hierarchical_predictors <- make.predictorMatrix(hierarchical_data)
 hierarchical_predictors[, c("id", "time_to_bsc_days", "event_bsc_or_death")] <- 0
 hierarchical_predictors[!names(hierarchical_methods) %in% hierarchical_incomplete, ] <- 0
 # -2 marks diagnosis_id as the cluster variable.
-hierarchical_predictors[hierarchical_incomplete, "diagnosis_id"] <- -2
+hierarchical_predictors[hierarchical_2l, "diagnosis_id"] <- -2
+if ("gender" %in% hierarchical_incomplete) {
+  hierarchical_predictors["gender", "diagnosis_id"] <- 0
+}
 
 hierarchical_path <- file.path(imputation_dir, "hierarchical.rds")
 
@@ -195,7 +207,7 @@ if (!file.exists(hierarchical_path)) {
     m = m,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = 2701L,
+    seed = analysis_seed("06-best-supportive-care", "imputation-hierarchical", imputation = 0L),
     printFlag = FALSE
   )
   saveRDS(imputation, hierarchical_path)
@@ -206,7 +218,7 @@ hierarchical_imputation <- readRDS(hierarchical_path)
 stopifnot(
   hierarchical_imputation$m == m,
   all(
-    hierarchical_imputation$predictorMatrix[hierarchical_incomplete, "diagnosis_id"] == -2
+    hierarchical_imputation$predictorMatrix[hierarchical_2l, "diagnosis_id"] == -2
   )
 )
 ```

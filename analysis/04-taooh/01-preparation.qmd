@@ -160,8 +160,14 @@ analysis_data <- cohort |>
   ) |>
   select(-y_taooh)
 
-# mostr's default first follow-up time (week 1) must be in the model data.
-stopifnot(min(analysis_data$week) == 1L)
+# mostr's default first follow-up time (week 1) must be present for every
+# analysed patient so none are silently dropped by avg_sops().
+first_weeks <- analysis_data |>
+  summarise(first_week = min(week), .by = id)
+stopifnot(
+  "Every analysed TAOOH patient must start at week 1." =
+    nrow(first_weeks) > 0L && all(first_weeks$first_week == 1L)
+)
 
 write_parquet(
   analysis_data,

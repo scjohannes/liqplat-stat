@@ -11,6 +11,7 @@ format: html
 #| include: false
 
 library(rstanarm)
+library(posterior)
 library(here)
 library(arrow)
 library(yaml)
@@ -18,6 +19,8 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "posterior.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 qol_dir <- here("analysis", "03-quality-of-life")
 results_dir <- here(
@@ -27,7 +30,7 @@ model_dir <- file.path(results_dir, "models")
 dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
 
 indices <- seq_len(config$imputation$m_supporting)
-n_draws <- config$posterior_draws$supporting
+n_draws <- as.integer(config$posterior_draws$supporting)
 horizon_days <- config$analysis$horizon_days
 ```
 
@@ -35,21 +38,33 @@ horizon_days <- config$analysis$horizon_days
 #| label: prepare-data
 #| include: false
 
+# Align diagnosis_group and numeric age_scaled identically with
+# analysis/03-quality-of-life/02-six-month-landmark/01-imputation.qmd.
 prepared <- read_parquet(file.path(qol_dir, "results", "prepared.parquet")) |>
+  as.data.frame() |>
   mutate(
-    diagnosis_group = factor(
-      diagnosis_group,
-      levels = unique(diagnosis_group[order(diagnosis_code)])
-    ),
     gender = factor(gender),
-    age_scaled = scale(age)
-  ) |>
-  as.data.frame()
+    age_scaled = (age - mean(age, na.rm = TRUE)) / sd(age, na.rm = TRUE),
+    diagnosis_group = fct_lump_n(factor(diagnosis), n = 4)
+  )
 
 vital_status_model <- readRDS(
   file.path(
     qol_dir, "02-six-month-landmark", "results", "vital-status-model.rds"
   )
+)
+
+stopifnot(
+  "diagnosis_group factor levels do not match vital-status-model.rds." =
+    identical(
+      levels(prepared$diagnosis_group),
+      levels(vital_status_model$data$diagnosis_group)
+    ),
+  "gender factor levels do not match vital-status-model.rds." =
+    identical(
+      levels(prepared$gender),
+      levels(vital_status_model$data$gender)
+    )
 )
 
 unresolved <- prepared$event_death == 0L &
@@ -78,14 +93,22 @@ completed_datasets <- indices |>
         standardise = FALSE,
         extrapolate = FALSE,
         draws = 1L,
-        seed = config$seeds$supporting + (index - 1) * 1000 + 2600,
+        seed = analysis_seed(
+          "02-overall-survival/03-death-at-26-weeks",
+          "vital-status-survfit",
+          imputation = index
+        ),
         return_matrix = TRUE
       )
       conditional_survival[unresolved] <- as.numeric(
         predicted_survival[[1L]][1L, ]
       )
 
-      set.seed(config$seeds$supporting + (index - 1) * 1000 + 2700)
+      set.seed(analysis_seed(
+        "02-overall-survival/03-death-at-26-weeks",
+        "vital-status-draw",
+        imputation = index
+      ))
       death_182[unresolved] <- rbinom(
         n = sum(unresolved),
         size = 1L,
@@ -115,51 +138,92 @@ saveRDS(
 #| label: fit-and-pool
 #| include: false
 
-draws <- indices |>
+fit_results <- indices |>
   map(function(index) {
     model_path <- file.path(model_dir, sprintf("model-%02d.rds", index))
     if (!file.exists(model_path)) {
-      model <- stan_glm(
-        death_182 ~ tx,
-        data = completed_datasets[[index]],
-        family = binomial(),
-        chains = 4L,
-        iter = 1000L,
-        warmup = 500L,
-        cores = 4L,
-        seed = config$seeds$supporting + (index - 1) * 1000 + 2800
-      )
+      iterations <- as.integer(config$mcmc$iterations)
+      warmup <- as.integer(config$mcmc$warmup)
+      adapt_delta <- config$mcmc$adapt_delta
+
+      for (attempt in 1:2) {
+        model <- stan_glm(
+          death_182 ~ tx,
+          data = completed_datasets[[index]],
+          family = binomial(),
+          chains = as.integer(config$mcmc$chains),
+          iter = iterations,
+          warmup = warmup,
+          cores = as.integer(config$mcmc$cores),
+          adapt_delta = adapt_delta,
+          seed = analysis_seed(
+            "02-overall-survival/03-death-at-26-weeks",
+            "fit",
+            imputation = index,
+            retry = attempt - 1L
+          )
+        )
+        if (stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed) break
+        iterations <- as.integer(config$mcmc$retry_iterations)
+        warmup <- as.integer(config$mcmc$retry_warmup)
+        adapt_delta <- config$mcmc$retry_adapt_delta
+      }
       saveRDS(model, model_path, compress = "xz")
     }
-    posterior <- as.matrix(readRDS(model_path))
 
-    set.seed(config$seeds$supporting + (index - 1) * 1000 + 2900)
-    posterior <- posterior[
-      sample.int(nrow(posterior), n_draws),
-      ,
-      drop = FALSE
-    ]
+    model <- readRDS(model_path)
+    fit_diag <- stan_fit_diagnostics(model, thresholds = config$diagnostics) |>
+      as_tibble() |>
+      mutate(imputation = index, .before = 1)
+
+    posterior <- as.matrix(model)
+    draw_indices <- stratified_draw_indices(
+      nrow(posterior),
+      model$stanfit@sim$chains,
+      n_draws
+    )
+    posterior <- posterior[draw_indices, , drop = FALSE]
     intercept <- posterior[, "(Intercept)"]
     treatment <- posterior[, "tx"]
 
-    tibble(
-      draw = seq_len(n_draws),
-      death_risk_usual_care = plogis(intercept),
-      death_risk_ctdna = plogis(intercept + treatment),
-      death_risk_difference = plogis(intercept + treatment) -
-        plogis(intercept),
-      imputation = index
+    list(
+      diagnostics = fit_diag,
+      draws = tibble(
+        draw = seq_len(n_draws),
+        death_risk_usual_care = plogis(intercept),
+        death_risk_ctdna = plogis(intercept + treatment),
+        death_risk_difference = plogis(intercept + treatment) -
+          plogis(intercept),
+        imputation = index
+      )
     )
-  }) |>
-  list_rbind()
+  })
+
+diagnostics <- map(fit_results, "diagnostics") |> list_rbind()
+draws <- map(fit_results, "draws") |> list_rbind()
+
+write_parquet(
+  diagnostics,
+  file.path(results_dir, "diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(
+  "Death-at-26-weeks logistic fits failed convergence diagnostics." =
+    all(diagnostics$passed)
+)
 
 risk_difference_summary <- draws$death_risk_difference |>
   summarize_posterior_draws() |>
   mutate(
     imputations = length(indices),
     posterior_draws_per_imputation = n_draws,
-    computationally_reduced = TRUE
+    computationally_reduced = config$imputation$m_supporting < config$imputation$m_main
   )
+
+mc_diagnostics <- estimand_mc_diagnostics(draws$death_risk_difference) |>
+  as_tibble() |>
+  mutate(estimand = "death_risk_difference", .before = 1)
 
 write_parquet(
   draws,
@@ -169,6 +233,11 @@ write_parquet(
 write_parquet(
   risk_difference_summary,
   file.path(results_dir, "summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```

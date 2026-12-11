@@ -17,6 +17,9 @@ library(posterior)
 library(ggdist)
 library(knitr)
 library(tidyverse)
+source(here("R", "markov.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
@@ -63,35 +66,53 @@ for (index in indices) {
   dd <- datadist(data)
   options(datadist = "dd")
 
-  model <- blrm(
-    y_landmark ~ tx + rcs(baseline_q30, 4),
-    pcontrast = pcontrast_tx,
-    data = data,
-    chains = config$markov$chains,
-    iter = config$markov$iterations,
-    warmup = config$markov$warmup,
-    backend = "cmdstan",
-    loo = FALSE,
-    sampling.args = list(
-      seed = config$seeds$qol + (index - 1) * 1000,
-      parallel_chains = config$markov$chains
+  attempts <- list(
+    list(
+      iter = config$mcmc$iterations,
+      warmup = config$mcmc$warmup,
+      adapt_delta = config$mcmc$adapt_delta,
+      seed = analysis_seed("qol-landmark-adjusted", "fit", imputation = index, retry = 0L)
+    ),
+    list(
+      iter = config$mcmc$retry_iterations,
+      warmup = config$mcmc$retry_warmup,
+      adapt_delta = config$mcmc$retry_adapt_delta,
+      seed = analysis_seed("qol-landmark-adjusted", "fit", imputation = index, retry = 1L)
     )
   )
 
-  stopifnot(
-    "A chain of the adjusted landmark model returned no draws." =
-      length(model$diagnostics$diagnostic_summary$ebfmi) == config$markov$chains
-  )
+  for (attempt in attempts) {
+    model <- blrm(
+      y_landmark ~ tx + rcs(baseline_q30, 4),
+      pcontrast = pcontrast_tx,
+      data = data,
+      chains = config$mcmc$chains,
+      iter = attempt$iter,
+      warmup = attempt$warmup,
+      backend = "cmdstan",
+      loo = FALSE,
+      sampling.args = list(
+        seed = attempt$seed,
+        parallel_chains = config$mcmc$cores,
+        adapt_delta = attempt$adapt_delta
+      )
+    )
+
+    model_dx <- markov_diagnostics(model, config$diagnostics)
+    if (isTRUE(model_dx$passed)) break
+  }
+
+  assert_markov_diagnostics(model_dx)
 
   saveRDS(model, model_paths[index], compress = "xz")
 }
+
+options(datadist = NULL)
 
 models <- map(model_paths, readRDS)
 ```
 
 ## Convergence
-
-- R-hat limit relaxed by 0.01 from the configured value: one imputation had R-hat 1.015.
 
 ```{r}
 #| label: check-convergence
@@ -99,10 +120,16 @@ models <- map(model_paths, readRDS)
 
 diagnostics <- models |>
   imap(\(model, index) {
-    stanGet(model) |>
-      as_draws_df() |>
-      summarise_draws() |>
-      mutate(imputation = index)
+    model_dx <- markov_diagnostics(model, config$diagnostics)
+    assert_markov_diagnostics(model_dx)
+
+    as.data.frame(model_dx$summary) |>
+      mutate(
+        imputation = index,
+        divergent_transitions = model_dx$divergent_transitions,
+        treedepth_exceeded = model_dx$treedepth_exceeded,
+        min_bfmi = model_dx$min_bfmi
+      )
   }) |>
   list_rbind()
 
@@ -112,25 +139,15 @@ write_parquet(
   compression = "zstd"
 )
 
-finite_rhat <- diagnostics$rhat[is.finite(diagnostics$rhat)]
-finite_bulk <- diagnostics$ess_bulk[is.finite(diagnostics$ess_bulk)]
-finite_tail <- diagnostics$ess_tail[is.finite(diagnostics$ess_tail)]
-
-passed <- length(finite_rhat) > 0L &&
-  length(finite_bulk) > 0L &&
-  length(finite_tail) > 0L &&
-  all(finite_rhat <= config$diagnostics$max_rhat + 0.01) &&
-  all(finite_bulk >= config$diagnostics$min_ess_bulk) &&
-  all(finite_tail >= config$diagnostics$min_ess_tail)
-
-if (!passed) stop("The pooled adjusted landmark QoL diagnostic check failed.")
-
 tibble(
   models = length(indices),
-  maximum_rhat = max(finite_rhat),
-  minimum_ess_bulk = min(finite_bulk),
-  minimum_ess_tail = min(finite_tail),
-  passed = passed
+  maximum_rhat = max(diagnostics$rhat),
+  minimum_ess_bulk = min(diagnostics$ess_bulk),
+  minimum_ess_tail = min(diagnostics$ess_tail),
+  divergent_transitions = sum(diagnostics |> distinct(imputation, divergent_transitions) |> pull(divergent_transitions)),
+  treedepth_exceeded = sum(diagnostics |> distinct(imputation, treedepth_exceeded) |> pull(treedepth_exceeded)),
+  minimum_bfmi = min(diagnostics$min_bfmi),
+  passed = TRUE
 ) |>
   kable()
 ```
@@ -170,11 +187,10 @@ draws <- models |>
         "tx" %in% colnames(model$draws)
     )
 
-    set.seed(config$seeds$qol + (index - 1) * 1000 + 400)
-    selected <- sample.int(
+    selected <- stratified_draw_indices(
       nrow(model$draws),
-      size = config$posterior_draws$main,
-      replace = FALSE
+      as.integer(model$chains),
+      config$posterior_draws$main
     )
 
     tibble(
@@ -185,6 +201,13 @@ draws <- models |>
     )
   }) |>
   list_rbind()
+
+mc_diagnostics <- bind_rows(
+  estimand_mc_diagnostics(draws$log_odds_ratio_worse) |>
+    mutate(quantity = "log_odds_ratio_worse", .before = 1L),
+  estimand_mc_diagnostics(draws$odds_ratio_worse) |>
+    mutate(quantity = "odds_ratio_worse", .before = 1L)
+)
 
 summary <- draws |>
   summarise(
@@ -206,6 +229,11 @@ write_parquet(
 write_parquet(
   summary,
   file.path(results_dir, "summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "mc-diagnostics.parquet"),
   compression = "zstd"
 )
 

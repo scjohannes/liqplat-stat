@@ -20,6 +20,7 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "05-unrestricted-hierarchical", "results"
@@ -87,15 +88,22 @@ imputation_data <- prepared |>
 #| include: false
 
 incomplete <- names(which(colSums(is.na(imputation_data)) > 0))
+incomplete_numeric <- setdiff(incomplete, "gender")
 
 methods <- make.method(imputation_data)
 methods[] <- ""
-methods[incomplete] <- "2l.pmm"
+methods[incomplete_numeric] <- "2l.pmm"
+if ("gender" %in% incomplete) {
+  methods["gender"] <- "logreg"
+}
 
 predictors <- make.predictorMatrix(imputation_data)
 predictors[, c("id", "survival_time_days_unrestricted")] <- 0
 predictors[!nzchar(methods), ] <- 0
-predictors[incomplete, "diagnosis_id"] <- -2
+predictors[incomplete_numeric, "diagnosis_id"] <- -2
+if ("gender" %in% incomplete) {
+  predictors["gender", "diagnosis_id"] <- 0
+}
 
 if (!file.exists(imputation_path)) {
   imputation <- mice(
@@ -105,7 +113,11 @@ if (!file.exists(imputation_path)) {
     m = config$imputation$m_supporting,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = 4101L,
+    seed = analysis_seed(
+      "02-overall-survival/05-unrestricted-hierarchical",
+      "imputation",
+      imputation = 0L
+    ),
     printFlag = FALSE
   )
 
@@ -141,7 +153,7 @@ completed_datasets <- map(indices, \(index) {
       completed$status_death_unrestricted,
       prepared$status_death_unrestricted
     ),
-    all(imputation$predictorMatrix[incomplete, "diagnosis_id"] == -2),
+    all(imputation$predictorMatrix[incomplete_numeric, "diagnosis_id"] == -2),
     # Binary ECOG and mGPS agree with the completed source values.
     identical(
       completed$ecog_binary,

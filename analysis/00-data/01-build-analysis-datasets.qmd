@@ -313,18 +313,25 @@ stopifnot(
 
 ## ctDNA samples
 
+- Multi-panel samples: `analysis_date` uses the earliest valid analysis (falling back to attempted analyses only if none is valid), and `n_mut` counts deduplicated mutations across valid analyses (`0` when valid with no mutations, `NA` when no valid analysis).
+
 ```{r}
 #| label: ctdna-samples
 
 analysis_by_sample <- ctdna_analyses |>
   group_by(sample_id) |>
   summarise(
-    analysis_date = if (all(is.na(analysis_date))) {
-      as.Date(NA)
-    } else {
-      min(analysis_date, na.rm = TRUE)
+    analysis_date = {
+      valid_dates <- analysis_date[valid_ctdna_result_derived & !is.na(analysis_date)]
+      all_dates <- analysis_date[!is.na(analysis_date)]
+      if (length(valid_dates) > 0L) {
+        min(valid_dates)
+      } else if (length(all_dates) > 0L) {
+        min(all_dates)
+      } else {
+        as.Date(NA)
+      }
     },
-    n_mut = sum(n_mut[valid_ctdna_result_derived], na.rm = TRUE),
     analysis_attempted = any(attempted_sample),
     analysis_valid = any(valid_ctdna_result_derived),
     ctdna_error_qc = if (length(unique(ctdna_error[!is.na(ctdna_error)])) == 1L) {
@@ -335,8 +342,38 @@ analysis_by_sample <- ctdna_analyses |>
     .groups = "drop"
   )
 
+has_variant_id <- "variant_id" %in% names(alterations)
+valid_mutations_by_sample <- alterations |>
+  inner_join(
+    ctdna_analyses |>
+      filter(valid_ctdna_result_derived) |>
+      select(analysis_id),
+    by = "analysis_id"
+  ) |>
+  mutate(
+    alt_type = tolower(trimws(as.character(alteration_type))),
+    alt_type = if_else(
+      alt_type %in% c("snv", "snp", "indel", "small_variant"),
+      "mutation",
+      alt_type
+    ),
+    variant_id_clean = if (has_variant_id) {
+      trimws(as.character(variant_id))
+    } else {
+      NA_character_
+    },
+    variant_key = if_else(
+      !is.na(variant_id_clean) & nzchar(variant_id_clean),
+      paste0("var:", variant_id_clean),
+      paste0("alt:", alteration_id)
+    )
+  ) |>
+  filter(!is.na(alt_type), alt_type == "mutation") |>
+  summarise(n_mut_dedup = n_distinct(variant_key), .by = sample_id)
+
 ctdna_samples <- ctdna_samples |>
-  left_join(analysis_by_sample, by = "sample_id")
+  left_join(analysis_by_sample, by = "sample_id") |>
+  left_join(valid_mutations_by_sample, by = "sample_id")
 
 stopifnot(
   "Every ctDNA sample must have at least one analysis." =
@@ -349,9 +386,14 @@ ctdna_samples <- ctdna_samples |>
   mutate(
     attempted_sample = !is.na(sample_date),
     valid_ctdna_result = analysis_valid,
-    ctdna_error_derived = as.integer(attempted_sample & !valid_ctdna_result)
+    ctdna_error_derived = as.integer(attempted_sample & !valid_ctdna_result),
+    n_mut = if_else(
+      valid_ctdna_result,
+      coalesce(as.integer(n_mut_dedup), 0L),
+      NA_integer_
+    )
   ) |>
-  select(-analysis_attempted, -analysis_valid)
+  select(-analysis_attempted, -analysis_valid, -n_mut_dedup)
 ```
 
 ## Alterations
@@ -464,7 +506,8 @@ stopifnot(
   "MTB discussion numbers are duplicated within a participant." =
     !anyDuplicated(mtb_discussions[c("id", "discussion_number")]),
   "MTB rows per participant differ from n_mtb." =
-    all(mtb_rows$n_rows == mtb_rows$n_mtb, na.rm = TRUE),
+    all(mtb_rows$n_rows == mtb_rows$n_mtb, na.rm = TRUE) &&
+      !any(mtb_rows$n_rows > 0L & is.na(mtb_rows$n_mtb)),
   "MTB day differs from the discussion and randomization dates." =
     mtb_discussions$day == as.numeric(
       mtb_discussions$mtb_date - cohort$randomization_date[mtb_patient]

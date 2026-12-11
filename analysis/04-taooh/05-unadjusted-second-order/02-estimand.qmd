@@ -14,14 +14,17 @@ library(here)
 library(arrow)
 library(yaml)
 library(mostr)
+library(posterior)
 library(ggdist)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 source(here("R", "posterior.R"))
 source(here("R", "plot-style.R"))
 
-n_draws <- config$posterior_draws$supporting
+n_draws <- config$posterior_draws$single
 
 horizon_days <- config$analysis$horizon_days
 stopifnot(horizon_days %% 7 == 0)
@@ -34,7 +37,7 @@ dir.create(estimand_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Post-estimation files carry the number of draws in their name, so changing
-# posterior_draws$supporting recomputes them.
+# posterior_draws$single recomputes them.
 estimand_path <- function(kind) {
   here(estimand_dir, sprintf("%s-01-draws-%d.parquet", kind, n_draws))
 }
@@ -49,19 +52,15 @@ estimand_path <- function(kind) {
 if (!file.exists(estimand_path("comparisons-draws"))) {
   model <- readRDS(here(results_dir, "models", "model-01.rds"))
 
+  estimand_seed <- analysis_seed("taooh-unadjusted", "estimand", imputation = 0L)
+
   sops <- avg_sops(
     model = model,
     variables = list(tx = c(0, 1)),
     times = seq_len(horizon_weeks),
-    y_levels = 1:5,
-    absorb = 5,
-    p_var = "yprev",
-    p2_var = "ypprev",
-    id_var = "id",
-    time_var = "week",
     include_re = TRUE,
     n_draws = n_draws,
-    seed = 1L,
+    seed = estimand_seed,
     posterior_summary = "median",
     return_draws = TRUE
   )
@@ -70,17 +69,11 @@ if (!file.exists(estimand_path("comparisons-draws"))) {
     model = model,
     variables = list(tx = c(0, 1)),
     estimand = "time_in_state",
-    state_sets = 1,
+    state_sets = 1L,
     times = seq_len(horizon_weeks),
-    y_levels = 1:5,
-    absorb = 5,
-    id_var = "id",
-    time_var = "week",
-    p_var = "yprev",
-    p2_var = "ypprev",
     include_re = TRUE,
     n_draws = n_draws,
-    seed = 1L,
+    seed = estimand_seed,
     posterior_summary = "median",
     return_draws = TRUE
   )
@@ -92,13 +85,24 @@ if (!file.exists(estimand_path("comparisons-draws"))) {
       !is.null(sop_draws) && !is.null(comparison_draws)
   )
 
+  sops_summary <- as.data.frame(sops) |>
+    mutate(
+      state = as.integer(as.character(state)),
+      tx = as.integer(as.character(tx))
+    )
+  sop_draws_df <- as.data.frame(sop_draws) |>
+    mutate(
+      state = as.integer(as.character(state)),
+      tx = as.integer(as.character(tx))
+    )
+
   write_parquet(
-    as.data.frame(sops),
+    sops_summary,
     estimand_path("sops-summary"),
     compression = "zstd"
   )
   write_parquet(
-    as.data.frame(sop_draws),
+    sop_draws_df,
     estimand_path("sops-draws"),
     compression = "zstd"
   )
@@ -151,6 +155,9 @@ home_time_summary <- summarize_posterior_draws(home_time_draws$draw) |>
     draws_per_imputation = n_draws
   )
 
+mc_diagnostics <- estimand_mc_diagnostics(home_time_draws$draw) |>
+  mutate(quantity = "taooh_weeks_difference", .before = 1L)
+
 write_parquet(
   as.data.frame(home_time_summary),
   here(results_dir, "home-time-summary.parquet"),
@@ -159,6 +166,11 @@ write_parquet(
 write_parquet(
   home_time_draws,
   here(results_dir, "home-time-comparison-draws.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  mc_diagnostics,
+  here(results_dir, "mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```

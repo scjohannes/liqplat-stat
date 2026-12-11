@@ -132,7 +132,10 @@ mtb_checks <- tibble(
   check = c("participant_not_in_cohort", "rows_differ_from_n_mtb"),
   n_violations = c(
     sum(!datasets$mtb_discussions$id %in% cohort$id),
-    sum(mtb_rows$n_rows != mtb_rows$n_mtb, na.rm = TRUE)
+    sum(
+      (mtb_rows$n_rows != mtb_rows$n_mtb & !is.na(mtb_rows$n_mtb)) |
+        (mtb_rows$n_rows > 0L & is.na(mtb_rows$n_mtb))
+    )
   )
 )
 

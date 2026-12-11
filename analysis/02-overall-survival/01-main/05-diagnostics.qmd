@@ -20,6 +20,8 @@ library(tidyverse)
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here("analysis", "02-overall-survival", "01-main", "results")
 trace_dir <- file.path(results_dir, "diagnostics", "trace-plots")
@@ -36,7 +38,7 @@ horizon_days <- config$analysis$horizon_days
 #| label: check-os-models
 #| include: false
 
-diagnostics <- seq_len(config$imputation$m_main) |>
+diagnostic_results <- seq_len(config$imputation$m_main) |>
   map(function(index) {
     model <- readRDS(
       file.path(results_dir, "models", sprintf("model-%02d.rds", index))
@@ -46,14 +48,11 @@ diagnostics <- seq_len(config$imputation$m_main) |>
       as_tibble() |>
       mutate(imputation = index)
 
-    rhat <- model_diagnostics$rhat
-    ess_bulk <- model_diagnostics$ess_bulk
-    ess_tail <- model_diagnostics$ess_tail
-    if (
-      any(rhat[is.finite(rhat)] > config$diagnostics$max_rhat) ||
-        any(ess_bulk[is.finite(ess_bulk)] < config$diagnostics$min_ess_bulk) ||
-        any(ess_tail[is.finite(ess_tail)] < config$diagnostics$min_ess_tail)
-    ) {
+    sampler_row <- stan_fit_diagnostics(model, thresholds = config$diagnostics) |>
+      as_tibble() |>
+      mutate(imputation = index, .before = 1)
+
+    if (!isTRUE(sampler_row$passed)) {
       stop("OS posterior diagnostics failed for imputation ", index, ".")
     }
 
@@ -71,11 +70,18 @@ diagnostics <- seq_len(config$imputation$m_main) |>
       height = max(4, 1.5 * ceiling(length(trace_variables) / 2))
     )
 
-    model_diagnostics
-  }) |>
-  list_rbind()
+    list(parameters = model_diagnostics, sampler = sampler_row)
+  })
+
+diagnostics <- map(diagnostic_results, "parameters") |> list_rbind()
+sampler_diagnostics <- map(diagnostic_results, "sampler") |> list_rbind()
 
 write_parquet(diagnostics, file.path(results_dir, "diagnostics.parquet"))
+write_parquet(
+  sampler_diagnostics,
+  file.path(results_dir, "sampler-diagnostics.parquet"),
+  compression = "zstd"
+)
 ```
 
 ## Kaplan–Meier versus the standardized model curves
@@ -142,11 +148,19 @@ survival_plot
 #| label: companion-cox-model
 #| include: false
 
-diagnostic_data <- readRDS(
+completed_first <- readRDS(
   file.path(results_dir, "imputations", "imputation-01.rds")
 ) |>
   complete(1) |>
-  mutate(mgps = factor(mgps, levels = 0:2)) |>
+  mutate(mgps = factor(mgps, levels = 0:2))
+
+stopifnot(
+  "Day-0 deaths must not be silently dropped." = all(
+    completed_first$event_death[completed_first$survival_time_days == 0] == 0L
+  )
+)
+
+diagnostic_data <- completed_first |>
   filter(survival_time_days > 0)
 
 cox_model <- coxph(
@@ -174,7 +188,7 @@ posterior_survival <- posterior_survfit(
   times = "survival_time_days",
   extrapolate = FALSE,
   draws = config$diagnostics$posterior_draws,
-  seed = config$seeds$diagnostics,
+  seed = analysis_seed("02-overall-survival/01-main", "cox-snell", imputation = 1L),
   return_matrix = TRUE
 )
 survival_draws <- as.matrix(posterior_survival[[1L]])

@@ -19,6 +19,7 @@ config <- read_yaml(here("config", "analysis.yml"))
 # The passive methods below call derive_ecog_binary() and derive_mgps(), so
 # they must exist in the global environment when mice() runs.
 source(here("R", "covariates.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here("analysis", "02-overall-survival", "01-main", "results")
 imputation_dir <- file.path(results_dir, "imputations")
@@ -84,7 +85,7 @@ for (index in indices) {
     m = 1,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = config$seeds$imputation + (index - 1) * 1000,
+    seed = analysis_seed("02-overall-survival/01-main", "imputation", imputation = index),
     printFlag = FALSE
   )
   saveRDS(imputation, imputation_paths[[index]], compress = "xz")

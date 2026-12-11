@@ -13,12 +13,15 @@ format:
 #| include: false
 
 library(mostr)
+library(posterior)
 library(ggdist)
 library(knitr)
 library(arrow)
 library(here)
 library(yaml)
 library(tidyverse)
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
@@ -55,14 +58,9 @@ sop_results <- indices |>
       model = model,
       variables = list(tx = c(0, 1)),
       times = 1:26,
-      y_levels = 1:8,
-      absorb = 8L,
-      p_var = "yprev",
-      id_var = "id",
-      time_var = "week",
       include_re = TRUE,
       n_draws = n_draws,
-      seed = config$seeds$supporting + (index - 1) * 1000 + 600,
+      seed = analysis_seed("qol-longitudinal-adjusted", "estimand", imputation = index),
       posterior_summary = "median",
       return_draws = TRUE
     )
@@ -207,7 +205,7 @@ estimand_summary <- comparison_draws |>
     horizon_weeks = 26L,
     imputations = n_distinct(imputation),
     posterior_draws_per_imputation = n_draws,
-    computationally_reduced = config$imputation$m_main < 50
+    computationally_reduced = config$imputation$m_supporting < 50
   )
 
 outputs <- list(
@@ -251,8 +249,11 @@ estimand_summary |>
 odds_ratio_draws <- indices |>
   map(\(index) {
     model <- readRDS(file.path(model_dir, sprintf("model-%02d.rds", index)))
-    set.seed(config$seeds$supporting + (index - 1) * 1000 + 650)
-    selected <- sample.int(nrow(model$draws), n_draws)
+    selected <- stratified_draw_indices(
+      nrow(model$draws),
+      as.integer(model$chains),
+      n_draws
+    )
 
     tibble(
       imputation = index,
@@ -311,14 +312,9 @@ time_benefit_draws <- indices |>
         variables = list(tx = c(0, 1)),
         estimand = "time_benefit",
         times = 1:26,
-        y_levels = 1:8,
-        absorb = 8L,
-        p_var = "yprev",
-        id_var = "id",
-        time_var = "week",
         include_re = TRUE,
         n_draws = tb_draws,
-        seed = config$seeds$supporting + (index - 1) * 1000 + 600,
+        seed = analysis_seed("qol-longitudinal-adjusted", "estimand", imputation = index),
         posterior_summary = "median",
         return_draws = TRUE
       )
@@ -352,6 +348,20 @@ time_benefit_summary <- time_benefit_draws |>
 write_parquet(
   time_benefit_summary,
   file.path(estimand_dir, "time-benefit-summary.parquet"),
+  compression = "zstd"
+)
+
+mc_diagnostics <- bind_rows(
+  estimand_mc_diagnostics(comparison_draws$draw) |>
+    mutate(quantity = "good_qol_weeks_difference", .before = 1L),
+  estimand_mc_diagnostics(odds_ratio_draws$odds_ratio) |>
+    mutate(quantity = "transition_odds_ratio", .before = 1L),
+  estimand_mc_diagnostics(time_benefit_draws$weeks) |>
+    mutate(quantity = "time_benefit_weeks", .before = 1L)
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(estimand_dir, "mc-diagnostics.parquet"),
   compression = "zstd"
 )
 

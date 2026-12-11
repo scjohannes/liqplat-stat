@@ -21,6 +21,8 @@ library(knitr)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 source(here("R", "survival.R"))
 source(here("R", "plot-style.R"))
 
@@ -31,7 +33,8 @@ figure_dir <- file.path(results_dir, "figures")
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
 m <- config$imputation$m_supporting
-n_draws <- as.integer(config$posterior_draws$supporting)
+n_draws_imputed <- as.integer(config$posterior_draws$supporting)
+n_draws_unadjusted <- as.integer(config$posterior_draws$single)
 
 prepared <- read_parquet(file.path(results_dir, "prepared.parquet"))
 max_follow_up <- max(prepared$pfs_time_days)
@@ -83,35 +86,21 @@ fits <- pmap(fit_index, function(adjustment, imputation) {
 #| include: false
 diagnostics <- fits |>
   map(function(fit) {
-    parameters <- summarise_draws(as_draws_array(fit$model))
-    sampler <- rstan::get_sampler_params(fit$model$stanfit, inc_warmup = FALSE)
-
-    tibble(
-      adjustment = fit$adjustment,
-      imputation = fit$imputation,
-      max_rhat = max(parameters$rhat, na.rm = TRUE),
-      min_ess_bulk = min(parameters$ess_bulk, na.rm = TRUE),
-      min_ess_tail = min(parameters$ess_tail, na.rm = TRUE),
-      divergences = sum(map_dbl(sampler, \(x) sum(x[, "divergent__"]))),
-      treedepth_hits = sum(map_dbl(sampler, \(x) sum(x[, "treedepth__"] >= 10))),
-      min_bfmi = min(map_dbl(
-        sampler,
-        \(x) mean(diff(x[, "energy__"])^2) / var(x[, "energy__"])
-      ))
-    )
+    stan_fit_diagnostics(fit$model, thresholds = config$diagnostics) |>
+      as_tibble() |>
+      mutate(
+        adjustment = fit$adjustment,
+        imputation = fit$imputation,
+        .before = 1L
+      )
   }) |>
   list_rbind()
 
 write_parquet(diagnostics, file.path(results_dir, "diagnostics.parquet"))
 
 stopifnot(
-  nrow(diagnostics) == 11L,
-  all(diagnostics$max_rhat <= config$diagnostics$max_rhat),
-  all(diagnostics$min_ess_bulk >= config$diagnostics$min_ess_bulk),
-  all(diagnostics$min_ess_tail >= config$diagnostics$min_ess_tail),
-  all(diagnostics$divergences == 0),
-  all(diagnostics$treedepth_hits == 0),
-  all(diagnostics$min_bfmi >= config$diagnostics$min_bfmi)
+  nrow(diagnostics) == nrow(fit_index),
+  all(diagnostics$passed)
 )
 ```
 
@@ -123,11 +112,13 @@ stopifnot(
 hr_draws <- fits |>
   map(function(fit) {
     hr <- exp(as.numeric(as.matrix(fit$model, pars = "tx")))
-
-    if (fit$imputation > 0L) {
-      set.seed(2600L + fit$imputation)
-      hr <- sample(hr, n_draws)
-    }
+    target_draws <- if (fit$imputation == 0L) n_draws_unadjusted else n_draws_imputed
+    draw_idx <- stratified_draw_indices(
+      n_total = length(hr),
+      n_chains = as.integer(fit$model$stanfit@sim$chains),
+      n_keep = target_draws
+    )
+    hr <- hr[draw_idx]
 
     if (fit$adjustment == "diagnosis") {
       stopifnot(
@@ -162,13 +153,19 @@ hr_summary <- hr_draws |>
 #| include: false
 curves <- fits |>
   map(function(fit) {
+    target_draws <- if (fit$imputation == 0L) n_draws_unadjusted else n_draws_imputed
+
     posterior_standardized_survival_draws(
       fit$model,
       fit$data,
       horizon = max_follow_up,
       n_points = 200L,
-      n_draws = n_draws,
-      seed = 2600L + fit$imputation
+      n_draws = target_draws,
+      seed = analysis_seed(
+        "05-progression-free-survival",
+        paste0("curves-", fit$adjustment),
+        imputation = fit$imputation
+      )
     ) |>
       mutate(adjustment = fit$adjustment, imputation = fit$imputation)
   }) |>
@@ -198,6 +195,11 @@ curve_summary <- curves |>
 checks <- fits |>
   map(function(fit) {
     newdata <- fit$data |> mutate(tx = 1)
+    check_seed <- analysis_seed(
+      "05-progression-free-survival",
+      paste0("check-", fit$adjustment),
+      imputation = fit$imputation
+    )
 
     individual <- posterior_survfit_compatible(
       fit$model,
@@ -207,7 +209,7 @@ checks <- fits |>
       standardise = FALSE,
       return_matrix = TRUE,
       draws = 100L,
-      seed = 2600L
+      seed = check_seed
     )[[1]]
 
     standardized <- posterior_survfit_compatible(
@@ -218,7 +220,7 @@ checks <- fits |>
       standardise = TRUE,
       return_matrix = TRUE,
       draws = 100L,
-      seed = 2600L
+      seed = check_seed
     )[[1]]
 
     error <- max(abs(rowMeans(individual) - as.numeric(standardized)))
@@ -241,7 +243,7 @@ checks <- fits |>
         standardise = FALSE,
         return_matrix = TRUE,
         draws = 100L,
-        seed = 2600L
+        seed = check_seed
       )[[1]]
 
       diagnosis_range <- max(apply(predictions, 1, \(x) diff(range(x))))
@@ -273,7 +275,7 @@ for (standardise in c(FALSE, TRUE)) {
     extrapolate = FALSE,
     standardise = standardise,
     draws = 20L,
-    seed = 123L,
+    seed = analysis_seed("05-progression-free-survival", "check-compatibility", imputation = 1L),
     return_matrix = TRUE
   )
 
@@ -291,6 +293,13 @@ for (standardise in c(FALSE, TRUE)) {
 #| include: false
 landmark_draws <- fits |>
   map(function(fit) {
+    target_draws <- if (fit$imputation == 0L) n_draws_unadjusted else n_draws_imputed
+    landmark_seed <- analysis_seed(
+      "05-progression-free-survival",
+      paste0("day182-", fit$adjustment),
+      imputation = fit$imputation
+    )
+
     predictions <- map(0:1, function(treatment) {
       newdata <- fit$data |> mutate(tx = treatment)
 
@@ -301,19 +310,19 @@ landmark_draws <- fits |>
         extrapolate = FALSE,
         standardise = TRUE,
         return_matrix = TRUE,
-        draws = n_draws,
-        seed = 2600L + fit$imputation
+        draws = target_draws,
+        seed = landmark_seed
       )[[1]] |>
         as.numeric()
     })
 
     contrast <- predictions[[2]] - predictions[[1]]
-    stopifnot(length(contrast) == n_draws, sd(contrast) > 0)
+    stopifnot(length(contrast) == target_draws, sd(contrast) > 0)
 
     tibble(
       adjustment = fit$adjustment,
       imputation = fit$imputation,
-      draw = seq_len(n_draws),
+      draw = seq_len(target_draws),
       usual_care = predictions[[1]],
       ctdna = predictions[[2]],
       contrast = contrast
@@ -321,14 +330,27 @@ landmark_draws <- fits |>
   }) |>
   list_rbind()
 
-adjusted_hr_counts <- hr_draws |>
-  filter(imputation > 0) |>
-  count(adjustment, imputation)
+hr_draw_counts <- count(hr_draws, adjustment, imputation)
+landmark_draw_counts <- count(landmark_draws, adjustment, imputation)
 
 stopifnot(
-  all(adjusted_hr_counts$n == n_draws),
-  all(count(landmark_draws, adjustment, imputation)$n == n_draws),
-  nrow(landmark_draws) == length(fits) * n_draws
+  nrow(hr_draw_counts) == nrow(fit_index),
+  all(hr_draw_counts$n == if_else(
+    hr_draw_counts$imputation == 0L,
+    n_draws_unadjusted,
+    n_draws_imputed
+  )),
+  nrow(landmark_draw_counts) == nrow(fit_index),
+  all(landmark_draw_counts$n == if_else(
+    landmark_draw_counts$imputation == 0L,
+    n_draws_unadjusted,
+    n_draws_imputed
+  )),
+  nrow(landmark_draws) == sum(if_else(
+    fit_index$imputation == 0L,
+    n_draws_unadjusted,
+    n_draws_imputed
+  ))
 )
 
 landmarks <- landmark_draws |>
@@ -341,6 +363,15 @@ landmarks <- landmark_draws |>
     probability_difference_positive = mean(contrast > 0),
     .by = adjustment
   )
+
+mc_diagnostics <- bind_rows(
+  hr_draws |>
+    reframe(estimand_mc_diagnostics(hazard_ratio), .by = adjustment) |>
+    mutate(estimand = "hazard_ratio", .before = 1L),
+  landmark_draws |>
+    reframe(estimand_mc_diagnostics(contrast), .by = adjustment) |>
+    mutate(estimand = "day_182_difference", .before = 1L)
+)
 ```
 
 ```{r}
@@ -352,6 +383,7 @@ write_parquet(landmark_draws, file.path(results_dir, "day-182-draws.parquet"))
 write_parquet(landmarks, file.path(results_dir, "day-182-summary.parquet"))
 write_parquet(checks, file.path(results_dir, "prediction-checks.parquet"))
 write_parquet(curves, file.path(results_dir, "standardized-survival-draws.parquet"))
+write_parquet(mc_diagnostics, file.path(results_dir, "mc-diagnostics.parquet"))
 ```
 
 ## Results
@@ -468,10 +500,18 @@ km_plot
 
 ```{r}
 #| label: tbl-pfs-diagnostics
-#| tbl-cap: "Sampler diagnostics for the eleven PFS models"
+#| tbl-cap: "Sampler diagnostics for the PFS models"
 diagnostics |>
   mutate(adjustment = unname(labels[adjustment])) |>
   kable(digits = 3)
+```
+
+```{r}
+#| label: tbl-pfs-mc-diagnostics
+#| tbl-cap: "Monte Carlo precision diagnostics for the PFS estimands"
+mc_diagnostics |>
+  mutate(adjustment = unname(labels[adjustment])) |>
+  kable(digits = 4)
 ```
 
 ```{r}

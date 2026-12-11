@@ -12,6 +12,7 @@ Depends:
     R (>= 4.6.1)
 Imports:
     cmdstanr,
+    collapse,
     knitr,
     rmarkdown,
     stanli,

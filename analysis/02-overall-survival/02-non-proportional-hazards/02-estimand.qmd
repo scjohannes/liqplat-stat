@@ -11,6 +11,7 @@ format: html
 library(rstanarm)
 library(survival)
 library(mice)
+library(posterior)
 library(ggdist)
 library(ggsurvfit)
 library(here)
@@ -21,6 +22,8 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 main_dir <- here("analysis", "02-overall-survival", "01-main", "results")
 results_dir <- here(
@@ -58,7 +61,11 @@ pooled_curves <- indices |>
       horizon = horizon_days,
       n_points = 200L,
       n_draws = n_draws,
-      seed = config$seeds$supporting + (index - 1) * 1000 + 100
+      seed = analysis_seed(
+        "02-overall-survival/02-non-proportional-hazards",
+        "curves",
+        imputation = index
+      )
     ) |>
       mutate(tx = as.integer(tx), imputation = index)
   }) |>
@@ -72,6 +79,15 @@ pooled_rmst <- pooled_curves |>
   pivot_wider(names_from = tx, values_from = rmst, names_prefix = "rmst_") |>
   arrange(imputation, draw) |>
   mutate(rmst_diff = rmst_1 - rmst_0)
+
+stopifnot(
+  "Treatment and control draws could not be matched." =
+    nrow(pooled_rmst) == length(indices) * n_draws && !anyNA(pooled_rmst)
+)
+
+mc_diagnostics <- estimand_mc_diagnostics(pooled_rmst$rmst_diff) |>
+  as_tibble() |>
+  mutate(estimand = "rmst_diff", .before = 1)
 
 rmst_summary <- pooled_rmst |>
   summarise(
@@ -108,6 +124,11 @@ write_parquet(
 write_parquet(
   rmst_summary,
   file.path(results_dir, "rmst-summary.parquet"),
+  compression = "zstd"
+)
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```

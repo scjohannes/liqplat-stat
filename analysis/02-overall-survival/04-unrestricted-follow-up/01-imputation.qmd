@@ -22,6 +22,7 @@ config <- read_yaml(here("config", "analysis.yml"))
 # The passive mice methods call derive_ecog_binary() and derive_mgps(), so
 # they must be visible in the global environment.
 source(here("R", "covariates.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "04-unrestricted-follow-up", "results"
@@ -108,7 +109,11 @@ if (!file.exists(imputation_path)) {
     m = config$imputation$m_supporting,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = config$seeds$supporting + 600,
+    seed = analysis_seed(
+      "02-overall-survival/04-unrestricted-follow-up",
+      "imputation",
+      imputation = 0L
+    ),
     printFlag = FALSE
   )
 

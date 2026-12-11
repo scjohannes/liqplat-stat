@@ -16,6 +16,7 @@ library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "seeds.R"))
 n_imputations <- config$imputation$m_supporting
 indices <- seq_len(n_imputations)
 
@@ -161,7 +162,7 @@ if (file.exists(baseline_imputation_path)) {
     method = methods,
     predictorMatrix = predictors,
     donors = config$imputation$donors,
-    seed = config$seeds$supporting + 500,
+    seed = analysis_seed("qol-longitudinal", "mice-baseline", imputation = 0L),
     printFlag = TRUE
   )
 
@@ -287,7 +288,7 @@ for (index in indices) {
       maxit = config$imputation$maxit,
       method = methods,
       predictorMatrix = predictors,
-      seed = config$seeds$supporting + (index - 1) * 1000 + 550,
+      seed = analysis_seed("qol-longitudinal", "mice-weekly", imputation = index),
       polr.to.loggedEvents = TRUE,
       printFlag = TRUE
     )

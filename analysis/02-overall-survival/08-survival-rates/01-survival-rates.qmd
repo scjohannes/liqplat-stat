@@ -11,6 +11,7 @@ format: html
 #| label: setup
 #| include: false
 
+library(posterior)
 library(ggdist)
 library(here)
 library(arrow)
@@ -20,6 +21,7 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "08-survival-rates", "results"
@@ -39,22 +41,29 @@ main_curves <- read_parquet(here(
   "survival-curves.parquet"
 ))
 
-unrestricted_curves <- seq_len(config$imputation$m_supporting) |>
-  map(\(index) {
-    read_parquet(here(
+unrestricted_paths <- seq_len(config$imputation$m_supporting) |>
+  map_chr(\(index) {
+    here(
       "analysis", "02-overall-survival", "04-unrestricted-follow-up",
       "results", "ph", "survival-curves",
       sprintf("survival-365-%02d.parquet", index)
-    ))
-  }) |>
-  list_rbind()
+    )
+  })
 
-rate_draws <- bind_rows(
-  survival_risk_draws(main_curves, horizon = 182) |>
-    mutate(horizon_days = 182L, model = "Primary adjusted OS"),
-  survival_risk_draws(unrestricted_curves, horizon = 365) |>
-    mutate(horizon_days = 365L, model = "Unrestricted adjusted PH OS")
-)
+rate_draws <- survival_risk_draws(main_curves, horizon = 182) |>
+  mutate(horizon_days = 182L, model = "Primary adjusted OS")
+
+if (all(file.exists(unrestricted_paths))) {
+  unrestricted_curves <- unrestricted_paths |>
+    map(read_parquet) |>
+    list_rbind()
+
+  rate_draws <- bind_rows(
+    rate_draws,
+    survival_risk_draws(unrestricted_curves, horizon = 365) |>
+      mutate(horizon_days = 365L, model = "Unrestricted adjusted PH OS")
+  )
+}
 
 # Both arms present, and every imputation contributes equally many draws.
 stopifnot("imputation" %in% names(rate_draws), setequal(rate_draws$tx, 0:1))
@@ -102,9 +111,21 @@ contrast_summary <- contrast_draws |>
     .by = c(horizon_days, model)
   )
 
+mc_diagnostics <- contrast_draws |>
+  summarise(
+    estimand_mc_diagnostics(risk_difference),
+    .by = c(horizon_days, model)
+  ) |>
+  mutate(estimand = "survival_risk_difference", .after = model)
+
 write_parquet(rate_summary, file.path(results_dir, "rates-summary.parquet"))
 write_parquet(contrast_summary, file.path(results_dir, "summary.parquet"))
 write_parquet(contrast_draws, file.path(results_dir, "estimand-draws.parquet"))
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
+  compression = "zstd"
+)
 ```
 
 ```{r}

@@ -67,6 +67,7 @@ stopifnot(
   all(endpoint$bsc_exclusion_reason %in% c(
     "included", "bsc_before_randomization", "no_positive_follow_up"
   )),
+  all(!endpoint$bsc_in_analysis[endpoint$event_on_randomization_day]),
   all(endpoint$event_bsc_or_death ==
         endpoint$event_bsc + endpoint$event_death_before_bsc),
   all(endpoint$event_bsc_or_death >= endpoint$event_bsc),
@@ -97,7 +98,12 @@ stopifnot(
 )
 
 endpoint_audit <- endpoint |>
-  count(tx, bsc_exclusion_reason, name = "participants")
+  summarise(
+    participants = n(),
+    event_on_randomization_day = sum(event_on_randomization_day),
+    post_mortem_event_date = sum(post_mortem_event_date),
+    .by = c(tx, bsc_exclusion_reason)
+  )
 
 event_counts <- prepared |>
   summarise(

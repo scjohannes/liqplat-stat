@@ -9,6 +9,7 @@ format: html
 #| label: setup
 
 library(marginaleffects)
+library(posterior)
 library(ggdist)
 library(arrow)
 library(here)
@@ -18,6 +19,8 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "plot-style.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "count-models.R"))
 
 results_dir <- here("analysis", "11-weekly-treatment", "results")
 figure_dir <- file.path(results_dir, "figures")
@@ -50,29 +53,21 @@ rate_draws <- tibble(
     "unadjusted"
   ),
   imputation = c(seq_along(adjusted_fits), 1L),
+  n_draws = c(
+    rep(as.integer(config$posterior_draws$supporting), length(adjusted_fits)),
+    as.integer(config$posterior_draws$single)
+  ),
   fit = c(adjusted_fits, unadjusted_fits),
   data = c(completed_datasets, list(treatment_data))
 ) |>
-  mutate(draws = map2(fit, data, \(fit, data) {
-    fit <- set_modeldata(fit, data)
-
-    counterfactual_data <- bind_rows(
-      data |> mutate(tx = 0),
-      data |> mutate(tx = 1)
-    ) |>
-      mutate(exposure_weeks = rate_weeks)
-
-    avg_predictions(
-      fit,
-      newdata = counterfactual_data,
-      by = "tx",
-      type = "response"
-    ) |>
-      get_draws() |>
-      mutate(drawid = as.integer(as.character(drawid))) |>
-      # brms orders draws by chain, so this keeps the first chain's draws.
-      filter(drawid <= config$posterior_draws$supporting) |>
-      select(tx, drawid, draw)
+  mutate(draws = pmap(list(fit, data, n_draws), \(fit, data, n_draws) {
+    marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_weeks",
+      rate_exposure = rate_weeks,
+      n_draws = n_draws
+    )
   })) |>
   select(adjustment, imputation, draws) |>
   unnest(draws)
@@ -87,6 +82,11 @@ treatment_draws <- rate_draws |>
     rate_ratio = rate_tx1 / rate_tx0,
     rate_difference = rate_tx1 - rate_tx0
   )
+
+stopifnot(
+  "Each weekly treatment estimand must reach the target draw count." =
+    all(count(treatment_draws, adjustment)$n == as.integer(config$posterior_draws$target_total))
+)
 
 write_parquet(
   treatment_draws,
@@ -224,30 +224,44 @@ marginal_rates_plot
 zi_draws <- tibble(
   adjustment = c(rep("adjusted", length(zi_adjusted_fits)), "unadjusted"),
   imputation = c(seq_along(zi_adjusted_fits), 1L),
+  n_draws = c(
+    rep(as.integer(config$posterior_draws$supporting), length(zi_adjusted_fits)),
+    as.integer(config$posterior_draws$single)
+  ),
   fit = c(zi_adjusted_fits, zi_unadjusted_fits),
   data = c(completed_datasets, list(treatment_data))
 ) |>
-  mutate(draws = map2(fit, data, \(fit, data) {
-    fit <- set_modeldata(fit, data)
-
-    counterfactual_data <- bind_rows(
-      data |> mutate(tx = 0),
-      data |> mutate(tx = 1)
-    ) |>
-      mutate(exposure_weeks = rate_weeks)
-
-    list(
-      rate = avg_predictions(fit, newdata = counterfactual_data, by = "tx", type = "response"),
-      zero_probability = avg_predictions(fit, newdata = counterfactual_data, by = "tx", dpar = "zi"),
-      count_rate = avg_predictions(fit, newdata = counterfactual_data, by = "tx", dpar = "mu")
-    ) |>
-      map(\(prediction) {
-        get_draws(prediction) |>
-          mutate(drawid = as.integer(as.character(drawid))) |>
-          filter(drawid <= config$posterior_draws$supporting) |>
-          select(tx, drawid, draw)
-      }) |>
-      list_rbind(names_to = "part")
+  mutate(draws = pmap(list(fit, data, n_draws), \(fit, data, n_draws) {
+    rate <- marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_weeks",
+      rate_exposure = rate_weeks,
+      n_draws = n_draws
+    )
+    draw_ids <- sort(unique(rate$drawid))
+    zero_probability <- marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_weeks",
+      rate_exposure = rate_weeks,
+      dpar = "zi",
+      draw_ids = draw_ids
+    )
+    count_rate <- marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_weeks",
+      rate_exposure = rate_weeks,
+      dpar = "mu",
+      draw_ids = draw_ids
+    )
+    bind_rows(
+      rate = rate,
+      zero_probability = zero_probability,
+      count_rate = count_rate,
+      .id = "part"
+    )
   })) |>
   select(adjustment, imputation, draws) |>
   unnest(draws) |>
@@ -258,6 +272,11 @@ zi_draws <- tibble(
     zero_probability_difference = zero_probability_tx1 - zero_probability_tx0,
     count_rate_ratio = count_rate_tx1 / count_rate_tx0
   )
+
+stopifnot(
+  "Each zero-inflated weekly treatment estimand must reach the target draw count." =
+    all(count(zi_draws, adjustment)$n == as.integer(config$posterior_draws$target_total))
+)
 
 write_parquet(
   zi_draws,
@@ -321,5 +340,42 @@ save_figure(
 )
 
 zi_rate_ratio_plot
+```
+
+## Monte Carlo precision
+
+```{r}
+#| label: tbl-mc-diagnostics
+#| tbl-cap: "Monte Carlo standard errors and effective sample sizes of the stacked weekly treatment estimand draws"
+
+mc_diagnostics <- bind_rows(
+  treatment_draws |>
+    pivot_longer(
+      c(rate_tx0, rate_tx1, rate_ratio, rate_difference),
+      names_to = "quantity",
+      values_to = "draw"
+    ) |>
+    mutate(model = "negbinomial"),
+  zi_draws |>
+    pivot_longer(
+      c(rate_ratio, rate_difference, zero_probability_difference, count_rate_ratio),
+      names_to = "quantity",
+      values_to = "draw"
+    ) |>
+    mutate(model = "zero_inflated_negbinomial")
+) |>
+  summarise(
+    mc = list(estimand_mc_diagnostics(draw)),
+    .by = c(model, adjustment, quantity)
+  ) |>
+  unnest(mc)
+
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "mc-diagnostics.parquet"),
+  compression = "zstd"
+)
+
+kable(mc_diagnostics, digits = 4)
 ```
 

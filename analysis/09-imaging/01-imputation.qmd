@@ -16,6 +16,7 @@ library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
 results_dir <- here("analysis", "09-imaging", "results")
@@ -129,6 +130,9 @@ imputation_data <- imaging_data |>
 methods <- make.method(imputation_data)
 methods[] <- ""
 methods["ecog_group"] <- "polr"
+if (anyNA(imputation_data$age)) {
+  methods["age"] <- "pmm"
+}
 
 if (!file.exists(imputation_path)) {
   imputation <- mice(
@@ -137,7 +141,7 @@ if (!file.exists(imputation_path)) {
     m = config$imputation$m_supporting,
     maxit = config$imputation$maxit,
     donors = config$imputation$donors,
-    seed = config$seeds$supporting + 2600L,
+    seed = analysis_seed("09-imaging", "imputation", imputation = 0L),
     printFlag = FALSE
   )
 
@@ -165,12 +169,14 @@ plot_mice_traces(mice_chain_stats(imputation))
 
 completed_datasets <- complete(imputation, action = "all") |>
   map(\(data) {
-    data |>
+    out <- data |>
       mutate(
         exposure_days = exp(log_exposure),
         ecog_group = factor(ecog_group, ordered = FALSE)
       ) |>
       select(-log_exposure)
+    stopifnot(!anyNA(out))
+    out
   })
 
 saveRDS(completed_datasets, completed_path, compress = "xz")

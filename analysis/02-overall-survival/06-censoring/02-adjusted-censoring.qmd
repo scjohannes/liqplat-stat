@@ -26,6 +26,10 @@ source(here("R", "plot-style.R"))
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+
+n_draws <- as.integer(config$posterior_draws$single)
 
 results_dir <- here(
   "analysis", "02-overall-survival", "06-censoring", "results",
@@ -56,7 +60,7 @@ for (pattern_dir in pattern_dirs) {
 #| include: false
 
 cohort <- read_parquet(
-  here("data", "private", "cohort_follow_up.parquet")
+  here("analysis", "00-data", "results", "analysis-cohort.parquet")
 )
 
 stopifnot(
@@ -149,11 +153,18 @@ patterns <- list(
   administrative = administrative_data
 )
 
+stopifnot(
+  "Day-0 deaths must not be silently dropped." = all(
+    cohort$status_death_unrestricted[
+      cohort$survival_time_days_unrestricted == 0
+    ] == 0L
+  )
+)
+
 # The participant censored at day zero contributes no positive-time
 # likelihood, but stays in the curves and the standardization population.
 fitting_data <- map(patterns, \(data) filter(data, follow_up_days > 0))
-
-max_follow_up <- max(cohort$potential_follow_up_days)
+pattern_horizons <- map_dbl(fitting_data, \(data) max(data$follow_up_days))
 ```
 
 ```{r}
@@ -172,37 +183,54 @@ kable(modal_replacements)
 
 models <- imap(fitting_data, \(data, pattern) {
   stopifnot(
-    all(
-      levels(patterns[[pattern]]$diagnosis) %in% as.character(data$diagnosis)
-    )
+    "Every diagnosis in the standardization cohort must appear in the fitting data." =
+      all(
+        levels(patterns[[pattern]]$diagnosis) %in% as.character(data$diagnosis)
+      )
   )
 
   model_path <- file.path(pattern_dirs[[pattern]], "models", "model-01.rds")
 
   if (!file.exists(model_path)) {
-    model <- stan_surv(
-      Surv(follow_up_days, censoring_event) ~
-        tx + ecog_binary + stage_binary + mgps + (1 | diagnosis),
-      data = data,
-      basehaz = "ms",
-      basehaz_ops = list(df = 5),
-      # Deliberately broad treatment prior, autoscaling off.
-      prior = normal(
-        location = rep(0, 5),
-        scale = c(5, rep(2.5, 4)),
-        autoscale = FALSE
-      ),
-      prior_intercept = normal(0, 20, autoscale = FALSE),
-      prior_aux = dirichlet(1),
-      prior_covariance = decov(),
-      chains = 4L,
-      cores = 4L,
-      iter = 2000L,
-      warmup = 1000L,
-      adapt_delta = 0.99,
-      seed = 4401L,
-      refresh = 100L
-    )
+    iterations <- as.integer(config$mcmc$iterations)
+    warmup <- as.integer(config$mcmc$warmup)
+    adapt_delta <- config$mcmc$adapt_delta
+
+    for (attempt in 1:2) {
+      model <- stan_surv(
+        Surv(follow_up_days, censoring_event) ~
+          tx + ecog_binary + stage_binary + mgps + (1 | diagnosis),
+        data = data,
+        basehaz = "ms",
+        basehaz_ops = list(df = 5),
+        # Deliberately broad treatment prior, autoscaling off.
+        prior = normal(
+          location = rep(0, 5),
+          scale = c(5, rep(2.5, 4)),
+          autoscale = FALSE
+        ),
+        prior_intercept = normal(0, 20, autoscale = FALSE),
+        prior_aux = dirichlet(1),
+        prior_covariance = decov(),
+        chains = as.integer(config$mcmc$chains),
+        cores = as.integer(config$mcmc$cores),
+        iter = iterations,
+        warmup = warmup,
+        adapt_delta = adapt_delta,
+        seed = analysis_seed(
+          paste0("02-overall-survival/06-censoring/", pattern),
+          "fit",
+          imputation = 0L,
+          retry = attempt - 1L
+        ),
+        refresh = 100L
+      )
+
+      if (stan_fit_diagnostics(model, thresholds = config$diagnostics)$passed) break
+      iterations <- as.integer(config$mcmc$retry_iterations)
+      warmup <- as.integer(config$mcmc$retry_warmup)
+      adapt_delta <- config$mcmc$retry_adapt_delta
+    }
 
     saveRDS(model, model_path, compress = "xz")
   }
@@ -223,7 +251,7 @@ parameters <- map(models, \(model) {
 })
 
 diagnostics <- imap(models, \(model, pattern) {
-  sampler <- rstan::get_sampler_params(model$stanfit, inc_warmup = FALSE)
+  fit_diag <- stan_fit_diagnostics(model, thresholds = config$diagnostics)
 
   tibble(
     fits = 1L,
@@ -231,17 +259,16 @@ diagnostics <- imap(models, \(model, pattern) {
     mice_maxit = NA_integer_,
     randomized = nrow(patterns[[pattern]]),
     fitted = nrow(fitting_data[[pattern]]),
-    max_rhat = max(parameters[[pattern]]$rhat, na.rm = TRUE),
-    min_ess_bulk = min(parameters[[pattern]]$ess_bulk, na.rm = TRUE),
-    min_ess_tail = min(parameters[[pattern]]$ess_tail, na.rm = TRUE),
-    divergences = sum(map_dbl(sampler, \(x) sum(x[, "divergent__"]))),
-    treedepth_hits = sum(map_dbl(sampler, \(x) sum(x[, "treedepth__"] >= 10))),
-    min_bfmi = min(map_dbl(sampler, \(x) {
-      mean(diff(x[, "energy__"])^2) / var(x[, "energy__"])
-    })),
+    max_rhat = fit_diag$max_rhat,
+    min_ess_bulk = fit_diag$min_ess_bulk,
+    min_ess_tail = fit_diag$min_ess_tail,
+    divergences = fit_diag$divergences,
+    treedepth_hits = fit_diag$treedepth_hits,
+    min_bfmi = fit_diag$min_bfmi,
     chains = model$stanfit@sim$chains,
-    iterations = model$stanfit@sim$iter,
-    warmup = model$stanfit@sim$warmup
+    iterations = fit_diag$iterations,
+    warmup = model$stanfit@sim$warmup,
+    passed = fit_diag$passed
   )
 })
 
@@ -256,12 +283,8 @@ iwalk(diagnostics, \(pattern_diagnostics, pattern) {
   )
 
   stopifnot(
-    pattern_diagnostics$max_rhat <= 1.01,
-    pattern_diagnostics$min_ess_bulk >= 400,
-    pattern_diagnostics$min_ess_tail >= 400,
-    pattern_diagnostics$divergences == 0,
-    pattern_diagnostics$treedepth_hits == 0,
-    pattern_diagnostics$min_bfmi >= 0.3
+    "Adjusted censoring model failed convergence diagnostics." =
+      isTRUE(pattern_diagnostics$passed)
   )
 })
 ```
@@ -274,9 +297,17 @@ iwalk(diagnostics, \(pattern_diagnostics, pattern) {
 #| label: hazard-ratio
 #| include: false
 
-adjusted_summaries <- map(models, \(model) {
-  hr <- exp(as.matrix(model, pars = "tx"))[, 1]
+hr_draws_by_pattern <- map(models, \(model) {
+  coef_draws <- as.matrix(model, pars = "tx")
+  selected <- stratified_draw_indices(
+    nrow(coef_draws),
+    model$stanfit@sim$chains,
+    n_draws
+  )
+  exp(coef_draws[selected, 1L])
+})
 
+adjusted_summaries <- map(hr_draws_by_pattern, \(hr) {
   tibble(
     median = median(hr),
     lower_95 = quantile(hr, 0.025),
@@ -284,6 +315,19 @@ adjusted_summaries <- map(models, \(model) {
     probability_higher_censoring = mean(hr > 1)
   )
 })
+
+mc_diagnostics <- imap(hr_draws_by_pattern, \(hr, pattern) {
+  estimand_mc_diagnostics(hr) |>
+    as_tibble() |>
+    mutate(pattern = pattern, estimand = "censoring_hazard_ratio", .before = 1)
+}) |>
+  list_rbind()
+
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "estimand-mc-diagnostics.parquet"),
+  compression = "zstd"
+)
 
 cohort_summaries <- map(patterns, \(data) {
   data |>
@@ -321,10 +365,14 @@ curve_summaries <- imap(models, \(model, pattern) {
   curves <- posterior_standardized_survival_draws(
     model,
     patterns[[pattern]],
-    horizon = max_follow_up,
+    horizon = pattern_horizons[[pattern]],
     n_points = 200L,
-    n_draws = 1000L,
-    seed = 4402L
+    n_draws = n_draws,
+    seed = analysis_seed(
+      paste0("02-overall-survival/06-censoring/", pattern),
+      "curves",
+      imputation = 0L
+    )
   )
 
   # Probabilities in [0, 1] and non-increasing within each draw.
@@ -351,6 +399,11 @@ curve_summaries <- imap(models, \(model, pattern) {
 #| include: false
 
 checks <- imap(models, \(model, pattern) {
+  check_seed <- analysis_seed(
+    paste0("02-overall-survival/06-censoring/", pattern),
+    "prediction-checks",
+    imputation = 0L
+  )
   newdata <- patterns[[pattern]] |>
     mutate(tx = 1)
 
@@ -362,7 +415,7 @@ checks <- imap(models, \(model, pattern) {
     standardise = FALSE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4403L
+    seed = check_seed
   )[[1]]
 
   standardized <- posterior_survfit_compatible(
@@ -373,7 +426,7 @@ checks <- imap(models, \(model, pattern) {
     standardise = TRUE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4403L
+    seed = check_seed
   )[[1]]
 
   # One row per diagnosis, otherwise identical.
@@ -391,7 +444,7 @@ checks <- imap(models, \(model, pattern) {
     standardise = FALSE,
     return_matrix = TRUE,
     draws = 100L,
-    seed = 4403L
+    seed = check_seed
   )[[1]]
 
   pattern_checks <- tibble(
@@ -440,7 +493,7 @@ reverse_plots <- imap(patterns, \(plot_data, pattern) {
   reverse_plot <- plot_km_model(
     km,
     curve_summaries[[pattern]],
-    x_max = max_follow_up,
+    x_max = pattern_horizons[[pattern]],
     y_label = "Probability of remaining uncensored",
     event_label = "Censoring"
   )

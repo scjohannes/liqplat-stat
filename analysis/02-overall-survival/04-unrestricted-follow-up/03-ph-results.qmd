@@ -13,6 +13,7 @@ format: html
 library(rstanarm)
 library(survival)
 library(mice)
+library(posterior)
 library(ggsurvfit)
 library(ggdist)
 library(knitr)
@@ -24,6 +25,8 @@ source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "survival.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "04-unrestricted-follow-up", "results"
@@ -35,7 +38,7 @@ dir.create(curve_dir, recursive = TRUE, showWarnings = FALSE)
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
 indices <- seq_len(config$imputation$m_supporting)
-n_draws <- 1000L
+n_draws <- as.integer(config$posterior_draws$supporting)
 
 imputations <- readRDS(file.path(results_dir, "imputations.rds"))
 ```
@@ -58,13 +61,19 @@ ph_results <- map(indices, \(index) {
   standardization_data <- complete(imputations, index) |>
     mutate(mgps = factor(mgps, levels = 0:2))
 
+  curve_seed <- analysis_seed(
+    "02-overall-survival/04-unrestricted-follow-up/ph",
+    "curves",
+    imputation = index
+  )
+
   curves <- posterior_standardized_survival_draws(
     model,
     standardization_data,
     horizon = max_follow_up,
     n_points = 200L,
     n_draws = n_draws,
-    seed = config$seeds$supporting + (index - 1) * 1000 + 800
+    seed = curve_seed
   ) |>
     as_tibble() |>
     mutate(tx = as.integer(tx), imputation = index)
@@ -77,27 +86,40 @@ ph_results <- map(indices, \(index) {
 
   # Survival exactly at day 365 (the curve grid above need not contain it),
   # with the same prediction seed so that the draws match the curves.
-  survival_365 <- posterior_standardized_survival_draws(
-    model,
-    standardization_data,
-    horizon = 365,
-    n_points = 2L,
-    n_draws = n_draws,
-    seed = config$seeds$supporting + (index - 1) * 1000 + 800
-  ) |>
-    as_tibble() |>
-    filter(time == 365) |>
-    mutate(tx = as.integer(tx), imputation = index)
-
-  write_parquet(
-    survival_365,
-    file.path(curve_dir, sprintf("survival-365-%02d.parquet", index)),
-    compression = "zstd"
+  # Guarded against max_follow_up so the M-spline is never extrapolated past
+  # observed follow-up.
+  survival_365_path <- file.path(
+    curve_dir,
+    sprintf("survival-365-%02d.parquet", index)
   )
+  if (max_follow_up >= 365) {
+    survival_365 <- posterior_standardized_survival_draws(
+      model,
+      standardization_data,
+      horizon = 365,
+      n_points = 2L,
+      n_draws = n_draws,
+      seed = curve_seed
+    ) |>
+      as_tibble() |>
+      filter(time == 365) |>
+      mutate(tx = as.integer(tx), imputation = index)
+
+    write_parquet(
+      survival_365,
+      survival_365_path,
+      compression = "zstd"
+    )
+  } else if (file.exists(survival_365_path)) {
+    file.remove(survival_365_path)
+  }
 
   coefficient_draws <- as.matrix(model, pars = "tx")
-  set.seed(config$seeds$supporting + (index - 1) * 1000 + 850)
-  selected_draws <- sample(seq_len(nrow(coefficient_draws)), n_draws)
+  selected_draws <- stratified_draw_indices(
+    nrow(coefficient_draws),
+    model$stanfit@sim$chains,
+    n_draws
+  )
 
   hazard_ratio <- tibble(
     imputation = index,
@@ -159,6 +181,16 @@ write_parquet(
 write_parquet(
   hr_summary,
   file.path(ph_dir, "hazard-ratio-summary.parquet"),
+  compression = "zstd"
+)
+
+mc_diagnostics <- estimand_mc_diagnostics(pooled_hr$hazard_ratio) |>
+  as_tibble() |>
+  mutate(estimand = "hazard_ratio", .before = 1)
+
+write_parquet(
+  mc_diagnostics,
+  file.path(ph_dir, "estimand-mc-diagnostics.parquet"),
   compression = "zstd"
 )
 ```

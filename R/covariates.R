@@ -3,8 +3,9 @@
 # Packages the calling notebook must attach: tidyverse (dplyr).
 
 
-# Modified Glasgow Prognostic Score: 0 if CRP <= 10 mg/L, otherwise 1 if
-# albumin >= 35 g/L and 2 if albumin < 35 g/L; missing if either is missing.
+# Modified Glasgow Prognostic Score (SAP): 0 if CRP <= 10 mg/L (regardless of
+# albumin), otherwise 1 if albumin >= 35 g/L and 2 if albumin < 35 g/L; missing
+# if CRP is missing, or if CRP > 10 mg/L and albumin is missing.
 derive_mgps <- function(albumin, c_reactive_protein) {
   # Factors (e.g. from mice) must be converted via their labels, not codes.
   albumin <- if (is.factor(albumin)) {
@@ -23,8 +24,9 @@ derive_mgps <- function(albumin, c_reactive_protein) {
   }
 
   case_when(
-    is.na(albumin) | is.na(c_reactive_protein) ~ NA_integer_,
+    is.na(c_reactive_protein) ~ NA_integer_,
     c_reactive_protein <= 10 ~ 0L,
+    is.na(albumin) ~ NA_integer_,
     albumin >= 35 ~ 1L,
     .default = 2L
   )

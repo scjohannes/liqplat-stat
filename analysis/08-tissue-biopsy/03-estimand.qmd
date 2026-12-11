@@ -7,6 +7,7 @@ format: html
 #| label: setup
 
 library(marginaleffects)
+library(posterior)
 library(ggdist)
 library(arrow)
 library(here)
@@ -15,12 +16,17 @@ library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "count-models.R"))
 source(here("R", "plot-style.R"))
 
 results_dir <- here("analysis", "08-tissue-biopsy", "results")
 figure_dir <- file.path(results_dir, "figures")
 
 dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+
+n_draws_imputed <- as.integer(config$posterior_draws$supporting)
+n_draws_unadjusted <- as.integer(config$posterior_draws$single)
 
 biopsy_data <- read_parquet(file.path(results_dir, "analysis-data.parquet"))
 completed_datasets <- readRDS(file.path(results_dir, "completed-datasets.rds"))
@@ -51,26 +57,20 @@ rate_draws <- tibble(
   fit = c(adjusted_fits, unadjusted_fits),
   data = c(completed_datasets, list(biopsy_data))
 ) |>
-  mutate(draws = map2(fit, data, \(fit, data) {
-    fit <- set_modeldata(fit, data)
+  mutate(draws = pmap(list(fit, data, adjustment), \(fit, data, adjustment) {
+    target_draws <- if (adjustment == "adjusted") {
+      n_draws_imputed
+    } else {
+      n_draws_unadjusted
+    }
 
-    counterfactual_data <- bind_rows(
-      data |> mutate(tx = 0),
-      data |> mutate(tx = 1)
-    ) |>
-      mutate(exposure_days = rate_days)
-
-    avg_predictions(
-      fit,
-      newdata = counterfactual_data,
-      by = "tx",
-      type = "response"
-    ) |>
-      get_draws() |>
-      mutate(drawid = as.integer(as.character(drawid))) |>
-      # brms orders draws by chain, so this keeps the first chain's draws.
-      filter(drawid <= config$posterior_draws$supporting) |>
-      select(tx, drawid, draw)
+    marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_days",
+      rate_exposure = rate_days,
+      n_draws = target_draws
+    )
   })) |>
   select(adjustment, imputation, draws) |>
   unnest(draws)
@@ -85,6 +85,16 @@ biopsy_draws <- rate_draws |>
     rate_ratio = rate_tx1 / rate_tx0,
     rate_difference = rate_tx1 - rate_tx0
   )
+
+biopsy_draw_counts <- count(biopsy_draws, adjustment, imputation)
+stopifnot(
+  !anyNA(biopsy_draws),
+  all(biopsy_draw_counts$n == if_else(
+    biopsy_draw_counts$adjustment == "adjusted",
+    n_draws_imputed,
+    n_draws_unadjusted
+  ))
+)
 
 write_parquet(
   biopsy_draws,
@@ -222,26 +232,41 @@ zi_draws <- tibble(
   fit = c(zi_adjusted_fits, zi_unadjusted_fits),
   data = c(completed_datasets, list(biopsy_data))
 ) |>
-  mutate(draws = map2(fit, data, \(fit, data) {
-    fit <- set_modeldata(fit, data)
+  mutate(draws = pmap(list(fit, data, adjustment), \(fit, data, adjustment) {
+    target_draws <- if (adjustment == "adjusted") {
+      n_draws_imputed
+    } else {
+      n_draws_unadjusted
+    }
 
-    counterfactual_data <- bind_rows(
-      data |> mutate(tx = 0),
-      data |> mutate(tx = 1)
-    ) |>
-      mutate(exposure_days = rate_days)
+    rate <- marginal_count_draws(
+      fit = fit,
+      data = data,
+      exposure_col = "exposure_days",
+      rate_exposure = rate_days,
+      n_draws = target_draws
+    )
+    shared_draw_ids <- sort(unique(rate$drawid))
 
     list(
-      rate = avg_predictions(fit, newdata = counterfactual_data, by = "tx", type = "response"),
-      zero_probability = avg_predictions(fit, newdata = counterfactual_data, by = "tx", dpar = "zi"),
-      count_rate = avg_predictions(fit, newdata = counterfactual_data, by = "tx", dpar = "mu")
+      rate = rate,
+      zero_probability = marginal_count_draws(
+        fit = fit,
+        data = data,
+        exposure_col = "exposure_days",
+        rate_exposure = rate_days,
+        dpar = "zi",
+        draw_ids = shared_draw_ids
+      ),
+      count_rate = marginal_count_draws(
+        fit = fit,
+        data = data,
+        exposure_col = "exposure_days",
+        rate_exposure = rate_days,
+        dpar = "mu",
+        draw_ids = shared_draw_ids
+      )
     ) |>
-      map(\(prediction) {
-        get_draws(prediction) |>
-          mutate(drawid = as.integer(as.character(drawid))) |>
-          filter(drawid <= config$posterior_draws$supporting) |>
-          select(tx, drawid, draw)
-      }) |>
       list_rbind(names_to = "part")
   })) |>
   select(adjustment, imputation, draws) |>
@@ -253,6 +278,16 @@ zi_draws <- tibble(
     zero_probability_difference = zero_probability_tx1 - zero_probability_tx0,
     count_rate_ratio = count_rate_tx1 / count_rate_tx0
   )
+
+zi_draw_counts <- count(zi_draws, adjustment, imputation)
+stopifnot(
+  !anyNA(zi_draws),
+  all(zi_draw_counts$n == if_else(
+    zi_draw_counts$adjustment == "adjusted",
+    n_draws_imputed,
+    n_draws_unadjusted
+  ))
+)
 
 write_parquet(
   zi_draws,
@@ -316,4 +351,34 @@ save_figure(
 )
 
 zi_rate_ratio_plot
+```
+
+## Monte Carlo diagnostics
+
+```{r}
+#| label: tbl-biopsy-mc-diagnostics
+#| tbl-cap: "Monte Carlo precision diagnostics for tissue-biopsy estimands"
+
+mc_diagnostics <- bind_rows(
+  biopsy_draws |>
+    pivot_longer(c(rate_ratio, rate_difference), names_to = "quantity", values_to = "draw") |>
+    reframe(estimand_mc_diagnostics(draw), .by = c(adjustment, quantity)) |>
+    mutate(model = "negbinomial", .before = 1L),
+  zi_draws |>
+    pivot_longer(
+      c(rate_ratio, rate_difference, zero_probability_difference, count_rate_ratio),
+      names_to = "quantity",
+      values_to = "draw"
+    ) |>
+    reframe(estimand_mc_diagnostics(draw), .by = c(adjustment, quantity)) |>
+    mutate(model = "zero_inflated", .before = 1L)
+)
+
+write_parquet(
+  mc_diagnostics,
+  file.path(results_dir, "mc-diagnostics.parquet"),
+  compression = "zstd"
+)
+
+kable(mc_diagnostics, digits = 4)
 ```

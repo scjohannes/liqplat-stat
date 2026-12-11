@@ -22,6 +22,8 @@ library(tidyverse)
 source(here("R", "plot-style.R"))
 
 config <- read_yaml(here("config", "analysis.yml"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here(
   "analysis", "02-overall-survival", "10-diagnosis-heterogeneity", "results"
@@ -47,44 +49,15 @@ cohort <- read_parquet(
 stopifnot(
   !anyNA(cohort$diagnosis),
   !anyDuplicated(cohort$id),
-  all(cohort$survival_time_days_unrestricted >= 0)
+  all(cohort$survival_time_days_unrestricted >= 0),
+  "Day-0 deaths must not be silently dropped." = all(
+    cohort$status_death_unrestricted[
+      cohort$survival_time_days_unrestricted == 0
+    ] == 0L
+  )
 )
 
-# Offset 500 keeps this seed apart from 01-main (multiples of 1000) and
-# 09-unadjusted (offsets 100-400).
-fit_seed <- config$seeds$survival + 500L
 model_path <- file.path(model_dir, "model.rds")
-
-sampler_diagnostics <- function(fit) {
-  parameters <- summarise_draws(as_draws_array(fit))
-  sampler <- rstan::get_sampler_params(fit$stanfit, inc_warmup = FALSE)
-  control <- fit$stanfit@stan_args[[1]]$control
-  max_depth <- control$max_treedepth %||% 10
-
-  tibble(
-    participants = nrow(fit$data),
-    diagnoses = nlevels(fit$data$diagnosis),
-    chains = fit$stanfit@sim$chains,
-    iter = fit$stanfit@sim$iter,
-    warmup = fit$stanfit@sim$warmup,
-    adapt_delta = control$adapt_delta %||% NA_real_,
-    max_rhat = max(parameters$rhat, na.rm = TRUE),
-    min_ess_bulk = min(parameters$ess_bulk, na.rm = TRUE),
-    min_ess_tail = min(parameters$ess_tail, na.rm = TRUE),
-    divergences = sum(map_dbl(sampler, \(x) sum(x[, "divergent__"]))),
-    treedepth_hits = sum(map_dbl(sampler, \(x) sum(x[, "treedepth__"] >= max_depth))),
-    min_bfmi = min(rstan::get_bfmi(fit$stanfit))
-  )
-}
-
-diagnostics_pass <- function(summary_row) {
-  summary_row$max_rhat <= config$diagnostics$max_rhat &&
-    summary_row$min_ess_bulk >= config$diagnostics$min_ess_bulk &&
-    summary_row$min_ess_tail >= config$diagnostics$min_ess_tail &&
-    summary_row$divergences <= config$diagnostics$max_divergent_transitions &&
-    summary_row$treedepth_hits <= config$diagnostics$max_treedepth_exceeded &&
-    summary_row$min_bfmi >= config$diagnostics$min_bfmi
-}
 ```
 
 ## Fitting
@@ -99,13 +72,13 @@ if (!file.exists(model_path)) {
 
   stopifnot(!anyNA(fitting_data), nrow(fitting_data) > 0L)
 
-  iterations <- 2000L
+  iterations <- as.integer(config$mcmc$iterations)
+  warmup <- as.integer(config$mcmc$warmup)
+  adapt_delta <- config$mcmc$adapt_delta
 
   # A fit that misses the diagnostic thresholds is refitted once with twice the
-  # iterations and a new seed.
+  # iterations, higher adapt_delta, and a new seed.
   for (attempt in 1:2) {
-    seed <- fit_seed + (attempt - 1L) * 500000L
-
     fit <- stan_surv(
       formula = Surv(
         survival_time_days_unrestricted,
@@ -118,17 +91,24 @@ if (!file.exists(model_path)) {
       prior_intercept = normal(0, 20),
       prior_aux = dirichlet(1),
       prior_covariance = decov(),
-      chains = 4L,
-      cores = 4L,
+      chains = as.integer(config$mcmc$chains),
+      cores = as.integer(config$mcmc$cores),
       iter = iterations,
-      warmup = iterations %/% 2L,
-      adapt_delta = 0.99,
+      warmup = warmup,
+      adapt_delta = adapt_delta,
       refresh = 0L,
-      seed = seed
+      seed = analysis_seed(
+        "02-overall-survival/10-diagnosis-heterogeneity",
+        "fit",
+        imputation = 0L,
+        retry = attempt - 1L
+      )
     )
 
-    if (diagnostics_pass(sampler_diagnostics(fit))) break
-    iterations <- 2L * iterations
+    if (stan_fit_diagnostics(fit, thresholds = config$diagnostics)$passed) break
+    iterations <- as.integer(config$mcmc$retry_iterations)
+    warmup <- as.integer(config$mcmc$retry_warmup)
+    adapt_delta <- config$mcmc$retry_adapt_delta
   }
 
   saveRDS(fit, model_path, compress = "xz")
@@ -157,7 +137,8 @@ stopifnot(
     fit$data$status_death_unrestricted,
     expected$status_death_unrestricted
   ),
-  all(as.character(cohort$diagnosis) %in% as.character(fit$data$diagnosis)),
+  "Every diagnosis in the standardization cohort must appear in the fitting data." =
+    all(as.character(cohort$diagnosis) %in% as.character(fit$data$diagnosis)),
   identical(names(fit$cnms), c("diagnosis", "diagnosis")),
   identical(unname(fit$cnms), list("(Intercept)", "tx")),
   setequal(
@@ -168,7 +149,19 @@ stopifnot(
 
 parameter_diagnostics <- summarise_draws(as_draws_array(fit)) |>
   as_tibble()
-summary_diagnostics <- sampler_diagnostics(fit)
+control <- fit$stanfit@stan_args[[1]]$control
+fit_diag <- stan_fit_diagnostics(fit, thresholds = config$diagnostics)
+summary_diagnostics <- fit_diag |>
+  as_tibble() |>
+  mutate(
+    participants = nrow(fit$data),
+    diagnoses = nlevels(fit$data$diagnosis),
+    chains = fit$stanfit@sim$chains,
+    iter = fit_diag$iterations,
+    warmup = fit$stanfit@sim$warmup,
+    adapt_delta = control$adapt_delta %||% NA_real_,
+    .before = 1
+  )
 
 write_parquet(
   parameter_diagnostics,
@@ -181,7 +174,7 @@ write_parquet(
   compression = "zstd"
 )
 
-if (!diagnostics_pass(summary_diagnostics)) {
+if (!isTRUE(summary_diagnostics$passed)) {
   stop("Diagnosis-heterogeneity OS model failed posterior diagnostics.")
 }
 

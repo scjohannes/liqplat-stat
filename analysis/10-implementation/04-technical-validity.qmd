@@ -15,6 +15,7 @@ library(here)
 library(yaml)
 library(arrow)
 library(brms)
+library(posterior)
 library(marginaleffects)
 library(ggdist)
 library(knitr)
@@ -22,6 +23,11 @@ library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "plot-style.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
+
+mcmc <- config$mcmc
+thresholds <- config$diagnostics
 
 results_dir <- here("analysis", "10-implementation", "results")
 models_dir <- file.path(results_dir, "models")
@@ -53,18 +59,25 @@ if (!file.exists(model_path)) {
     ctdna_error_derived ~ 1 + (1 | id),
     data = samples,
     family = bernoulli("logit"),
-    iter = 2000L,
-    chains = 4L,
-    cores = 1L,
+    iter = mcmc$iterations,
+    warmup = mcmc$warmup,
+    chains = mcmc$chains,
+    cores = mcmc$cores,
+    control = list(adapt_delta = mcmc$adapt_delta),
     backend = "stanli",
-    seed = config$seeds$supporting + 2L,
-    refresh = 0L,
-    control = list(adapt_delta = 0.95)
+    seed = analysis_seed("10-implementation", "technical_validity", imputation = 0L),
+    refresh = 0L
   )
   saveRDS(fit, model_path, compress = "xz")
 }
 
 fit <- readRDS(model_path)
+fit_diagnostics <- stan_fit_diagnostics(fit, thresholds = thresholds)
+stopifnot(
+  "Technical validity model must pass convergence diagnostics." =
+    isTRUE(fit_diagnostics$passed)
+)
+kable(fit_diagnostics, digits = 3)
 ```
 
 ## Probability of a technical error

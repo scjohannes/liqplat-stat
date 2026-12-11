@@ -10,16 +10,22 @@ format: html
 library(rstanarm)
 library(survival)
 library(mice)
+library(posterior)
+library(arrow)
 library(here)
 library(yaml)
 library(tidyverse)
 
 config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "covariates.R"))
+source(here("R", "diagnostics.R"))
+source(here("R", "seeds.R"))
 
 results_dir <- here("analysis", "02-overall-survival", "01-main", "results")
 model_dir <- file.path(results_dir, "models")
 dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
+
+indices <- seq_len(config$imputation$m_main)
 ```
 
 - Day-0 censoring: dropped from fitting, kept in the estimand.
@@ -28,7 +34,7 @@ dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
 #| label: fit-os-models
 #| include: false
 
-for (index in seq_len(config$imputation$m_main)) {
+for (index in indices) {
   model_path <- file.path(model_dir, sprintf("model-%02d.rds", index))
   if (file.exists(model_path)) next
 
@@ -43,13 +49,16 @@ for (index in seq_len(config$imputation$m_main)) {
     completed_data$c_reactive_protein
   )
   stopifnot(
-    "Binary ECOG is inconsistent with the completed ECOG values." = all(
-      is.na(expected_ecog_binary) |
-        coalesce(completed_data$ecog_binary == expected_ecog_binary, FALSE)
-    ),
-    "mGPS is inconsistent with the completed albumin and CRP values." = all(
-      is.na(expected_mgps) |
-        coalesce(completed_data$mgps == expected_mgps, FALSE)
+    "Binary ECOG is missing or inconsistent with the completed ECOG values." =
+      !anyNA(expected_ecog_binary) &&
+        !anyNA(completed_data$ecog_binary) &&
+        all(completed_data$ecog_binary == expected_ecog_binary),
+    "mGPS is missing or inconsistent with the completed albumin and CRP values." =
+      !anyNA(expected_mgps) &&
+        !anyNA(completed_data$mgps) &&
+        all(completed_data$mgps == expected_mgps),
+    "Day-0 deaths must not be silently dropped." = all(
+      completed_data$event_death[completed_data$survival_time_days == 0] == 0L
     )
   )
 
@@ -57,24 +66,62 @@ for (index in seq_len(config$imputation$m_main)) {
     mutate(mgps = factor(mgps, levels = 0:2)) |>
     filter(survival_time_days > 0)
 
-  fit <- stan_surv(
-    formula = Surv(survival_time_days, event_death) ~
-      tx + ecog_binary + stage_binary + lung + mgps,
-    data = fitting_data,
-    basehaz = "ms",
-    basehaz_ops = list(df = 5),
-    prior = normal(
-      location = rep(0, 6),
-      scale = c(0.55, rep(2.5, 5))
-    ),
-    prior_intercept = normal(0, 20),
-    prior_aux = dirichlet(1),
-    chains = 4L,
-    cores = 4L,
-    iter = 2000L,
-    warmup = 1000L,
-    seed = config$seeds$survival + (index - 1) * 1000
-  )
+  stopifnot(!anyNA(fitting_data), nrow(fitting_data) > 0L)
+
+  iterations <- as.integer(config$mcmc$iterations)
+  warmup <- as.integer(config$mcmc$warmup)
+  adapt_delta <- config$mcmc$adapt_delta
+
+  for (attempt in 1:2) {
+    fit <- stan_surv(
+      formula = Surv(survival_time_days, event_death) ~
+        tx + ecog_binary + stage_binary + lung + mgps,
+      data = fitting_data,
+      basehaz = "ms",
+      basehaz_ops = list(df = 5),
+      prior = normal(
+        location = rep(0, 6),
+        scale = c(0.55, rep(2.5, 5))
+      ),
+      prior_intercept = normal(0, 20),
+      prior_aux = dirichlet(1),
+      chains = as.integer(config$mcmc$chains),
+      cores = as.integer(config$mcmc$cores),
+      iter = iterations,
+      warmup = warmup,
+      adapt_delta = adapt_delta,
+      seed = analysis_seed(
+        "02-overall-survival/01-main",
+        "fit",
+        imputation = index,
+        retry = attempt - 1L
+      )
+    )
+
+    if (stan_fit_diagnostics(fit, thresholds = config$diagnostics)$passed) break
+    iterations <- as.integer(config$mcmc$retry_iterations)
+    warmup <- as.integer(config$mcmc$retry_warmup)
+    adapt_delta <- config$mcmc$retry_adapt_delta
+  }
+
   saveRDS(fit, model_path, compress = "xz")
 }
+
+sampler_diagnostics <- map(indices, \(index) {
+  fit <- readRDS(file.path(model_dir, sprintf("model-%02d.rds", index)))
+  stan_fit_diagnostics(fit, thresholds = config$diagnostics) |>
+    as_tibble() |>
+    mutate(imputation = index, .before = 1)
+}) |>
+  list_rbind()
+
+write_parquet(
+  sampler_diagnostics,
+  file.path(results_dir, "sampler-diagnostics.parquet"),
+  compression = "zstd"
+)
+
+stopifnot(
+  "Main OS fits failed convergence diagnostics." = all(sampler_diagnostics$passed)
+)
 ```
