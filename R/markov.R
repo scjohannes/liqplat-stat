@@ -1,7 +1,9 @@
-# Convergence diagnostics for Bayesian Markov models fitted with
-# mostr::mostm(engine = "blrm") (rmsb::blrm() fits, cmdstan backend).
+# Convergence diagnostics and chunked time-benefit post-estimation for Bayesian
+# Markov models fitted with mostr::mostm(engine = "blrm") (rmsb::blrm() fits,
+# cmdstan backend).
 #
-# Packages the calling notebook must attach: posterior.
+# Packages the calling notebook must attach: posterior (plus mostr for
+# markov_time_benefit_draws()).
 
 
 # Per-parameter R-hat and bulk/tail ESS plus sampler diagnostics, checked
@@ -220,4 +222,126 @@ assert_markov_diagnostics <- function(diagnostics) {
     stop("Markov posterior diagnostics failed the configured thresholds.")
   }
   invisible(diagnostics)
+}
+
+
+# Chunked posterior draws of the marginal ordinal time-benefit estimand for a
+# mostr::mostm(engine = "blrm") fit. Mirrors mostr:::avg_sops_blrm() by
+# predicting state occupancy probabilities in memory-bounded draw chunks and
+# reducing each chunk directly to the patient-averaged time benefit:
+#   sum_t [P(Y_cmp(t) < Y_ref(t)) - P(Y_cmp(t) > Y_ref(t))]
+# avoiding the full draw x patient x time x state data frame allocated by
+# mostr::avg_comparisons(..., estimand = "time_benefit").
+markov_time_benefit_draws <- function(model,
+                                      variables = list(tx = c(0, 1)),
+                                      times,
+                                      newdata = NULL,
+                                      include_re = TRUE,
+                                      n_draws = 100L,
+                                      seed = NULL,
+                                      chunk_size = NULL) {
+  if (!inherits(model, "blrm")) {
+    stop("`model` must be a fitted `blrm` Markov model.")
+  }
+  if (!is.list(variables) || length(variables) != 1L || length(variables[[1L]]) != 2L) {
+    stop("`variables` must specify a single two-level contrast, e.g. list(tx = c(0, 1)).")
+  }
+  if (!is.numeric(times) || length(times) < 1L || any(!is.finite(times))) {
+    stop("`times` must be a non-empty numeric vector of finite time points.")
+  }
+
+  mostr_ns <- asNamespace("mostr")
+  settings <- mostr_ns$resolve_markov_settings(model)
+  resolved_vars <- mostr_ns$resolve_comparison_variables(
+    variables,
+    model = model,
+    newdata = newdata,
+    fn = "markov_time_benefit_draws()",
+    settings = settings
+  )
+  setup <- mostr_ns$avg_comparison_setup(
+    model = model,
+    newdata = newdata,
+    variables = resolved_vars,
+    by = NULL,
+    times = times,
+    settings = settings,
+    include_re = include_re
+  )
+
+  var_name <- names(resolved_vars)[[1L]]
+  grid_vals <- setup$grid[[var_name]]
+  expected_vals <- resolved_vars[[1L]]
+  if (setup$n_cf != 2L || nrow(setup$newdata_pred) != 2L * setup$n_each ||
+      !identical(as.character(grid_vals), as.character(expected_vals))) {
+    stop("Unexpected counterfactual grid layout for time-benefit calculation.")
+  }
+
+  draw_indices <- mostr_ns$select_posterior_draws(model, n_draws, seed)
+  n_requested <- length(draw_indices)
+  n_each <- setup$n_each
+  n_times <- length(setup$times)
+  n_states <- length(settings$y_levels)
+  cells_per_draw <- nrow(setup$newdata_pred) * n_times * n_states
+
+  effective_chunk_size <- chunk_size %||%
+    getOption("mostr.blrm_avg_chunk_size") %||%
+    mostr_ns$posterior_chunk_size(cells_per_draw, n_requested)
+  chunks <- mostr_ns$split_draw_indices(draw_indices, chunk_size = effective_chunk_size)
+
+  gamma_draws <- mostr_ns$cache_blrm_gamma_draws(model, draw_indices, include_re)
+  prediction_cache <- if (is.null(settings$p2_var)) {
+    cache <- new.env(parent = emptyenv())
+    cache$cursor <- 0L
+    cache$X <- list()
+    cache$Z <- list()
+    cache
+  } else {
+    NULL
+  }
+
+  idx_ref <- seq_len(n_each)
+  idx_cmp <- n_each + idx_ref
+  estimates <- numeric(n_requested)
+  cursor <- 1L
+
+  for (chunk in chunks) {
+    if (!is.null(prediction_cache)) {
+      prediction_cache$cursor <- 0L
+    }
+    arr <- mostr_ns$predict_markov_sops(
+      model = model,
+      newdata = setup$newdata_pred,
+      times = setup$times,
+      settings = settings,
+      include_re = include_re,
+      n_draws = NULL,
+      .draw_indices = chunk,
+      .n_draws_total = n_requested,
+      .gamma_draws = mostr_ns$subset_cached_draw_matrix(gamma_draws, draw_indices, chunk),
+      .prediction_cache = prediction_cache
+    )
+
+    nd <- length(chunk)
+    m_ref <- matrix(arr[, idx_ref, , , drop = FALSE], nrow = nd * n_each * n_times, ncol = n_states)
+    m_cmp <- matrix(arr[, idx_cmp, , , drop = FALSE], nrow = nd * n_each * n_times, ncol = n_states)
+    benefit <- mostr_ns$ordinal_pairwise_benefit(m_ref, m_cmp)
+
+    # `arr` stores draws along the first dimension (varying fastest), so each
+    # row of `matrix(benefit, nrow = nd)` holds all patient x time values for
+    # one posterior draw.
+    rows <- cursor:(cursor + nd - 1L)
+    estimates[rows] <- rowSums(matrix(benefit, nrow = nd)) / n_each
+    cursor <- cursor + nd
+  }
+
+  if (any(!is.finite(estimates))) {
+    stop("Time-benefit draws contain missing or non-finite values.")
+  }
+
+  data.frame(
+    draw_id = as.integer(draw_indices),
+    estimate = estimates,
+    stringsAsFactors = FALSE
+  )
 }

@@ -21,6 +21,7 @@ library(here)
 library(yaml)
 library(tidyverse)
 source(here("R", "diagnostics.R"))
+source(here("R", "markov.R"))
 source(here("R", "seeds.R"))
 source(here("R", "plot-style.R"))
 
@@ -290,7 +291,7 @@ write_parquet(
 
 - Per participant and week: P(better state with ctDNA) − P(worse state), from the two counterfactual state
   distributions; summed over weeks 1–26 and averaged over participants. Positive favours ctDNA.
-- Fewer draws than the SOPs (config `time_benefit`); cached per imputation.
+- Computed in memory-bounded draw chunks (`markov_time_benefit_draws()`); cached per imputation.
 
 ```{r}
 #| label: time-benefit
@@ -307,18 +308,14 @@ time_benefit_draws <- indices |>
     if (!file.exists(path)) {
       model <- readRDS(file.path(model_dir, sprintf("model-%02d.rds", index)))
 
-      time_benefit <- avg_comparisons(
+      draws <- markov_time_benefit_draws(
         model = model,
         variables = list(tx = c(0, 1)),
-        estimand = "time_benefit",
         times = 1:26,
         include_re = TRUE,
         n_draws = tb_draws,
-        seed = analysis_seed("qol-longitudinal-unadjusted", "estimand", imputation = index),
-        posterior_summary = "median",
-        return_draws = TRUE
+        seed = analysis_seed("qol-longitudinal-unadjusted", "estimand", imputation = index)
       )
-      draws <- as.data.frame(attr(time_benefit, "draws"))
 
       stopifnot(
         "Time-benefit draws are incomplete" =
