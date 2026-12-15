@@ -73,7 +73,7 @@ valid_non_mutation_samples <- alterations |>
 
 # Earliest valid sample taken on or before treatment start (blood is drawn before the
 # first infusion on that day), or any valid sample if no treatment start is recorded;
-# ties on date are broken by sample_id. Preserve exported sample-level ctdna_detected.
+# ties on date are broken by sample_id.
 baseline <- samples |>
   filter(id %in% selected_ids) |>
   left_join(select(cohort, id, treatment_start_date), by = "id") |>
@@ -86,13 +86,12 @@ baseline <- samples |>
   distinct(id, .keep_all = TRUE) |>
   left_join(valid_non_mutation_samples, by = "sample_id") |>
   mutate(
-    ctdna_detected = as.logical(ctdna_detected),
+    ctdna_detected = n_mut > 0L,
     has_cnv_or_fusion = coalesce(has_cnv_or_fusion, FALSE)
   )
 
 stopifnot(
-  "Valid baseline samples must have non-missing ctdna_detected and n_mut." =
-    !anyNA(baseline$ctdna_detected) && !anyNA(baseline$n_mut)
+  "Valid baseline samples must have a non-missing n_mut." = !anyNA(baseline$n_mut)
 )
 
 baseline_detection_qc <- tibble(
