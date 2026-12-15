@@ -25,6 +25,7 @@ config <- read_yaml(here("config", "analysis.yml"))
 source(here("R", "plot-style.R"))
 source(here("R", "diagnostics.R"))
 source(here("R", "seeds.R"))
+source(here("R", "count-models.R"))
 
 mcmc <- config$mcmc
 thresholds <- config$diagnostics
@@ -68,6 +69,20 @@ if (!file.exists(model_path)) {
     seed = analysis_seed("10-implementation", "technical_validity", imputation = 0L),
     refresh = 0L
   )
+  # As in the other brms analyses: a fit that fails the diagnostics is refitted
+  # once with retry_iterations and retry_adapt_delta and a distinct seed.
+  fit <- refit_unconverged_brms(
+    list(fit),
+    seed = \(index) analysis_seed(
+      "10-implementation",
+      "technical_validity",
+      imputation = 0L,
+      retry = 1L
+    ),
+    thresholds = thresholds,
+    retry_iter = mcmc$retry_iterations,
+    retry_adapt_delta = mcmc$retry_adapt_delta
+  )[[1]]
   saveRDS(fit, model_path, compress = "xz")
 }
 
